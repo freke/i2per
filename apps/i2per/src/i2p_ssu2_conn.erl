@@ -7,7 +7,7 @@ phase.
 Exactly one process owns one session's handshake state and packet numbers;
 a bad peer can only kill its own session. Handshake failures are permanent:
 a protocol violation or exhausted identical retransmissions ends the
-process (`exit({protocol_error | handshake_timeout, Phase})`) — recovery is
+process (`exit({protocol_error, _} | {shutdown, {handshake_timeout, Phase}})`) — recovery is
 the transport manager's job (`m:i2p_peer`), never this process's.
 
 ## Roles
@@ -178,7 +178,7 @@ clearing `remote_ri` in isolation once made every Charlie reply sign over
 %%
 %% **It is a floor rather than the value**, because this wait covers the direct
 %% handshake with Bob *and then* the relay phase. A flat 15 s would therefore
-%% contain the whole of Bob's retransmit budget, which at the default is 9 s,
+%% contain the whole of Bob's retransmit budget, which at the default is 10 s,
 %% leaving the relay itself about six — and an operator who raised
 %% `handshake_max_resends` would have the leg killed before Bob's handshake
 %% could finish. A bound that degrades as it is tuned toward working is not a
@@ -756,8 +756,21 @@ handle_info(retransmit, State = #{resends := N}) ->
     case N >= handshake_max_resends() of
         true ->
             Phase = maps:get(timer_phase, State, established),
-            exit({handshake_timeout, Phase}),
-            {stop, shutdown, State};
+            %% Routine on a live network: a peer that never answered is not a
+            %% crash. Count and log it here, then stop with a `shutdown` reason
+            %% so the temporary child leaves no crash report or supervisor
+            %% report behind. The phase rides along in the reason for the peer
+            %% manager's `ssu2_dial_parked` event.
+            ok = i2p_counters:add(ssu2_handshake_timeout, 1),
+            i2p_log:debug(
+                ssu2_handshake_timeout,
+                #{
+                    peer => peer_hash(State),
+                    phase => Phase,
+                    endpoint => maps:get(endpoint, State, undefined)
+                }
+            ),
+            {stop, {shutdown, {handshake_timeout, Phase}}, State};
         false ->
             case maps:get(last_packet, State, undefined) of
                 undefined ->
@@ -2014,12 +2027,14 @@ forward_block(B, {Acc, State}) ->
             %% RouterInfo is the tested peer's own, carrying its intro key.
             State1 = cache_pt_target(RIData, State),
             {[Ri | Acc], State1};
-        {path_challenge, _} = Challenge ->
-            %% Keepalive probes are forwarded to the owner so it can observe
-            %% the liveness exchange; the reply is sent by `handle_keepalive/2`.
-            {[Challenge | Acc], State};
-        {path_response, _} = Response ->
-            {[Response | Acc], State};
+        {path_challenge, _} ->
+            %% Keepalive probes are answered by `handle_keepalive/2`, and a
+            %% path_response is a liveness signal already observed by datagram
+            %% receipt. Neither has an owner-side handler, so forwarding them
+            %% would only make the peer manager warn about them as unhandled.
+            {Acc, State};
+        {path_response, _} ->
+            {Acc, State};
         {congestion, _Flags} ->
             %% Congestion-control feedback from the peer. i2per's send side
             %% is governed by its own window and RTT estimate; the peer's
