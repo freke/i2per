@@ -54,12 +54,12 @@ Rows are one verdict, not prose: **done** (implemented and exercised),
 | Post-quantum (ML-KEM) NTCP2 | absent | i2pd 2.59+; new crypto, out of scope per header |
 | Charlie / introducer role | done | in-session RelayResponse and out-of-session HolePunch (type 11), rate-limited and endpoint-checked (`A740VAB`); tests: `i2p_relay_tests`, `i2p_ssu2_relay_SUITE` |
 | Automatic NetDb-driven Charlie selection | done | SSU2 + peer_test + public address candidates; uniform random; one Charlie per cycle; per-Alice 60s rate limit; code-2 reject on failure; tests: `i2p_ssu2_peertest_SUITE` |
-| Peer testing | done | measured reachability ladder; tests: `i2p_peertest_tests`, `i2p_ssu2_peertest_SUITE` |
+| Peer testing | done | measured reachability ladder; a `reachable` test also discovers the external SSU2 endpoint from message 7's Address block and republishes it when no `published_host` is pinned (`7ZVJ155`); tests: `i2p_peertest_tests`, `i2p_ssu2_peertest_SUITE` |
 | Measured reachability | done | see `CD7ZBVH`; tests: `i2p_ssu2_reachability_SUITE` |
 | TUN interface | partial (separate app) | `i2per_tun` companion app (ADR 0001), shape (a) flow translator (SAM STREAM + RAW/DATAGRAM helpers); the packet data path is out of 1.0.0 scope - it writes raw stream payload into the packet-oriented TUN device (no TCP termination / IP synthesis; see `T57SS4F`); tests: `i2per_tun_*_tests` |
 | SOCKS / HTTP proxy / BOB / I2PControl | partial (separate app) | SOCKS and HTTP proxy implemented and shipped as `i2per_proxy`; BOB protocol and I2PControl not implemented (I2PControl is 3.x work, see `TZFYB9R`); tests: `i2per_proxy_*_tests` |
 | In-built status monitor | done (separate app) | `i2per_status` presentation app; held fields rendered (peers/tunnels/netdb/config/SAM), derived rates and reachability ladder; absent: graceful shutdown, non-SAM service rows, peer-test error reasons; tests: `i2per_status_*_tests` |
-| UPnP / NAT traversal service | partial (separate app) | `i2p_upnp_srv` (off by default, hot-switchable); SSDP discovery, SOAP port mapping with renewal; opens the pinhole only and does not discover or publish the gateway's external address: the operator must set app env `i2per` -> `host` to the gateway's external address and `ntcp2_published` to `true` for a reachable RouterAddress (see `A21WPAC`); tests: `i2p_upnp_srv_tests` |
+| UPnP / NAT traversal service | done (separate app) | `i2p_upnp_srv` (off by default, hot-switchable); SSDP discovery, SOAP port mapping with renewal, `GetExternalIPAddress` discovery, and automatic rebuild/republish of the RouterInfo over the gateway's external address (NTCP2 and SSU2) unless app env `i2per` -> `published_host` pins one; tests: `i2p_upnp_srv_tests`, `i2p_identity_tests`, `i2p_peer_tests` |
 
 ## 1.0.0 material explicitly listed
 

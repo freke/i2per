@@ -95,8 +95,16 @@ EOF
 
 # Canonical form `find` yields -- `_SUITE.erl` already stripped -- so the lists
 # above can be matched against the tree directly.
+#
+# **`_build` is pruned, not filtered afterwards.** An app built from its own
+# directory (`cd apps/i2per_status && rebar3 ...`) leaves a copy of every suite
+# under `apps/i2per_status/_build/test/lib/.../test/`, and a plain `find` lists
+# those copies beside the sources. rebar3 then runs each duplicated suite twice,
+# and the copy runs with a beam path deep enough that `m:i2per_status_listener`
+# climbs past the repository root looking for the built web app. Pruning the
+# build tree keeps one entry per suite, which is what a tier is a partition of.
 suites() {
-    find apps -path '*/test/*_SUITE.erl' \
+    find apps -type d -name _build -prune -o -path '*/test/*_SUITE.erl' -print \
         | sed 's|_SUITE\.erl$||' \
         | sort
 }

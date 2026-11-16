@@ -15,7 +15,7 @@
 
 -export([all/0, suite/0]).
 -export([
-    boot_firewalled_when_private_host/1,
+    boot_unknown_when_private_host/1,
     peertest_results_reachability/1,
     one_firewalled_demotion_demotes_immediately/1,
     measured_reachability_drives_the_caps/1,
@@ -29,28 +29,27 @@ suite() ->
 
 all() ->
     [
-        boot_firewalled_when_private_host,
+        boot_unknown_when_private_host,
         peertest_results_reachability,
         one_firewalled_demotion_demotes_immediately,
         measured_reachability_drives_the_caps,
         test_in_flight_moves_the_rung_to_testing
     ].
 
-%% A loopback/private-host boot is firewalled by construction: it cannot accept
-%% inbound SSU2, so the decision is immediate, on both families, with the
-%% aggregate `{reachability, ssu2, firewalled}` event. The measured detail is
-%% the honest answer for a profile pinned that way: no test ran, so the rung
-%% reads `unknown` with reason `own_config`.
-boot_firewalled_when_private_host(_Config) ->
+%% A private-host boot is no longer pinned to `own_config`: `allow_private_host`
+%% now means "bind to a private address", and reachability is decided by
+%% measurement. With no peer test concluded yet the verdict stays `unknown` on
+%% both families, with an undefined reason (#JNJ3AB6).
+boot_unknown_when_private_host(_Config) ->
     start_app(true),
     try
-        ?assertEqual(firewalled, i2p_ssu2_reachability:status()),
-        ?assertEqual(firewalled, i2p_ssu2_reachability:status(ipv4)),
-        ?assertEqual(firewalled, i2p_ssu2_reachability:status(ipv6)),
+        ?assertEqual(unknown, i2p_ssu2_reachability:status()),
+        ?assertEqual(unknown, i2p_ssu2_reachability:status(ipv4)),
+        ?assertEqual(unknown, i2p_ssu2_reachability:status(ipv6)),
         ?assertEqual(
             #{
-                ipv4 => #{rung => unknown, reason => own_config},
-                ipv6 => #{rung => unknown, reason => own_config}
+                ipv4 => #{rung => unknown, reason => undefined},
+                ipv6 => #{rung => unknown, reason => undefined}
             },
             i2p_ssu2_reachability:detail()
         )

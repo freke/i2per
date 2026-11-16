@@ -33,6 +33,7 @@
     sup_wiring/1,
     fresh_status/1,
     build_timeout_clears_pending/1,
+    inbound_build_timeout_clears_pending/1,
     otbrm_roundtrip/1,
     pool_disabled_without_env/1,
     pool_queues_builds_to_target/1,
@@ -89,6 +90,7 @@ all() ->
         sup_wiring,
         fresh_status,
         build_timeout_clears_pending,
+        inbound_build_timeout_clears_pending,
         otbrm_roundtrip,
         pool_disabled_without_env,
         pool_queues_builds_to_target,
@@ -1339,6 +1341,49 @@ build_timeout_clears_pending(_Config) ->
         stop_tunnel_srv(Pid)
     end.
 
+%% Inbound build timeout clears pending_in and is counted as an inbound
+%% timeout, mirroring build_timeout_clears_pending/1. An unreachable router
+%% (Charlie cannot dial us) is the common cause: the ShortTunnelBuild never
+%% comes back, the timer fires, and the build must leave pending_in and show
+%% up as tunnels_failed_inbound_timeout instead of pinning the map forever.
+inbound_build_timeout_clears_pending(_Config) ->
+    Router = make_router(),
+    ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    {Pid, _Local} = start_tunnel_srv(Router),
+    try
+        MsgID = crypto:strong_rand_bytes(4),
+        Build = #{
+            tunnel_ids => [100, 101, 102],
+            router_hashes => [<<1:32/unit:8>>, <<2:32/unit:8>>, <<3:32/unit:8>>],
+            hop_keys =>
+                [
+                    #{
+                        reply_key => crypto:strong_rand_bytes(32),
+                        layer_key => crypto:strong_rand_bytes(32),
+                        iv_key => crypto:strong_rand_bytes(32),
+                        noise_h => crypto:strong_rand_bytes(32)
+                    }
+                 || _ <- lists:seq(1, 3)
+                ],
+            timer_ref => make_ref(),
+            pool => client
+        },
+        ok = inject_pending_inbound_build(MsgID, Build),
+        #{pending_in := Pending1} = i2p_tunnel_srv:status(),
+        ?assert(maps:is_key(MsgID, Pending1)),
+        Before = i2p_counters:snapshot(),
+        i2p_tunnel_srv ! {build_timeout, MsgID},
+        #{pending_in := Pending2} = i2p_tunnel_srv:status(),
+        ?assertNot(maps:is_key(MsgID, Pending2)),
+        After = i2p_counters:snapshot(),
+        ?assertEqual(
+            maps:get(tunnels_failed_inbound_timeout, Before, 0) + 1,
+            maps:get(tunnels_failed_inbound_timeout, After, 0)
+        )
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
 %% Full OTBRM round-trip: 4 routers, 3-hop build, sealed records
 %% delivered back — the tunnel activates with correct per-hop layer keys.
 otbrm_roundtrip(_Config) ->
@@ -1586,6 +1631,14 @@ seed_netdb(N) ->
 inject_pending_build(MsgID, Build) ->
     sys:replace_state(i2p_tunnel_srv, fun(#{pending := Pending} = State) ->
         State#{pending := maps:put(MsgID, Build, Pending)}
+    end),
+    ok.
+
+%% inject_pending_inbound_build/2 — insert a pending inbound build record via
+%% sys:replace_state, mirroring inject_pending_build/2 for the pending_in map.
+inject_pending_inbound_build(MsgID, Build) ->
+    sys:replace_state(i2p_tunnel_srv, fun(#{pending_in := PendingIn} = State) ->
+        State#{pending_in := maps:put(MsgID, Build, PendingIn)}
     end),
     ok.
 

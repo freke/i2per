@@ -51,16 +51,28 @@ main(Args) ->
 live_gate(Rep) ->
     Peers = maps:get(<<"peers">>, Rep, 0),
     Growth = maps:get(<<"netdb_router_info_growth">>, Rep, 0),
+    Tunnels =
+        maps:get(<<"tunnels_built">>, Rep,
+            maps:get(<<"tunnels_active">>, Rep, 0)),
     case Peers > 0 andalso Growth > 0 of
-        true ->
-            ok;
         false ->
             io:format(
                 standard_error,
                 "live smoke failed: peers=~p netdb_router_info_growth=~p (need both > 0)~n",
                 [Peers, Growth]
             ),
-            halt(1)
+            halt(1);
+        true ->
+            case Tunnels > 0 of
+                true -> ok;
+                false ->
+                    io:format(
+                        standard_error,
+                        "live smoke: no local tunnels built or active (peers=~p growth=~p); exiting 2~n",
+                        [Peers, Growth]
+                    ),
+                    halt(2)
+            end
     end.
 
 parse([], Acc) ->

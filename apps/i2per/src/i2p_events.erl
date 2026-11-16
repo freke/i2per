@@ -34,6 +34,11 @@ Emitted events (`t:event/0`):
   refused to carry, and which of the three reasons applied
 - `{leaseset_published, DestHash}` / `{leaseset_publish_failed, DestHash, Reason}`
 - `{peertest_result, AddressType, Result}` — one SSU2 peer test concluded
+- `{external_address, AddressType, {IpBytes, Port}}` — Charlie's view of this
+  router's external SSU2 endpoint, taken from a peer test that proved the
+  endpoint dialable from the open network. `IpBytes` are 4 or 16 bytes in
+  network order. The peer manager adopts the endpoint unless the operator
+  pinned `published_host` (#7ZVJ155)
 - `{reachability, ssu2, Status}` — the router's inbound reachability decision,
   derived from `peertest_result` events (`firewalled` | `reachable` | `unknown`)
 - `{lookup_failed, Key, Kind, Reason}` — a lookup did not produce its record; the
@@ -159,7 +164,7 @@ lookup service not being running, where there is no key and nothing was asked fo
     %% only this one says which.
     | {peer_send_stalled, i2p_crypto:hash(), i2p_ntcp2_conn:send_stalled_reason()}
     | {tunnel_built, direction(), pos_integer()}
-    | {tunnel_failed, direction(), rejected | invalid}
+    | {tunnel_failed, direction(), rejected | invalid | timeout}
     | {tunnel_expired, direction()}
     %% A build record this router refused to carry, with the receive tunnel ID it
     %% was for and which of the three refusal causes applied.
@@ -173,6 +178,13 @@ lookup service not being running, where there is no key and nothing was asked fo
     | {sam_session_created, binary(), term()}
     | {sam_session_closed, binary()}
     | {peertest_result, i2p_peertest:address_type(), i2p_peertest:result()}
+    %% Charlie's view of our external SSU2 endpoint, from a peer test that
+    %% concluded `reachable`. The address bytes are network order (4 or 16);
+    %% the port is the NAT-assigned one a new peer would dial. Emitted only
+    %% when the observation is trustworthy evidence — an endpoint Charlie
+    %% could not reach unsolicited is not a mapping worth advertising — and
+    %% consumed by the peer manager as an external-address discovery source.
+    | {external_address, i2p_peertest:address_type(), {binary(), 1024..65535}}
     | {reachability, ssu2, firewalled | reachable | unknown}
     | {ssu2_block_unhandled, atom()}
     | {ssu2_send_queue_full, atom()}

@@ -41,6 +41,27 @@ tuple_becomes_array_test() ->
         roundtrip(#{v => list_to_tuple(lists:seq(1, 9))})
     ).
 
+%% Process-local handles. `json:encode/1` raises `unsupported_type` on a
+%% reference, pid, port or fun, and a pending tunnel build carries a
+%% `timer_ref`, so the first build in flight was enough to make `/status.json`
+%% answer 500. Printing them keeps the body parseable and still names the
+%% object for whoever reads a bug report.
+process_handles_encode_test() ->
+    Snap = #{ref => make_ref(), pid => self(), callable => fun() -> ok end},
+    Decoded = roundtrip(Snap),
+    <<"#Ref<", _/binary>> = maps:get(<<"ref">>, Decoded),
+    ?assertMatch(<<_/binary>>, maps:get(<<"pid">>, Decoded)),
+    ?assertMatch(<<_/binary>>, maps:get(<<"callable">>, Decoded)),
+    %% Ports vary by how the VM was started, so assert the clause only against a
+    %% port that this VM actually has.
+    case erlang:ports() of
+        [Port | _] ->
+            #{<<"port">> := PortBin} = roundtrip(#{port => Port}),
+            <<"#Port<", _/binary>> = PortBin;
+        [] ->
+            ok
+    end.
+
 %% A tuple nested inside a list, and a list inside a map: recursion matters, or
 %% the top-level clause passes and the nested value still crashes the encoder.
 nested_shapes_encode_test() ->

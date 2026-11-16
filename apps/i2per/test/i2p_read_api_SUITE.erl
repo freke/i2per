@@ -239,8 +239,20 @@ backlog_reaches_the_read_api(_Config) ->
 %% quantities, not for "anything new".
 looks_derived(Name) when is_atom(Name) ->
     Text = string:lowercase(atom_to_list(Name)),
+    %% "rate" and "ratio" are matched as whole underscore-delimited segments
+    %% rather than as substrings: "explorations", "separate" and "moderate"
+    %% contain those letters but are not derived quantities. Other tokens are
+    %% matched as substrings, since they are specific enough not to collide
+    %% with ordinary words.
+    Segments = string:split(Text, "_", all),
     lists:any(
-        fun(Word) -> string:find(Text, Word) =/= nomatch end,
+        fun(Word) ->
+            case Word of
+                "rate" -> lists:member(Word, Segments);
+                "ratio" -> lists:member(Word, Segments);
+                _ -> string:find(Text, Word) =/= nomatch
+            end
+        end,
         [
             "rate",
             "ratio",

@@ -177,13 +177,14 @@ do_build_inbound(
         true ->
             SelectedHashes = lists:sublist(HopHashes, Len),
             TunnelIds = [Base + I || I <- lists:seq(0, Len)],
+            MsgID = i2p_i2np:fresh_msg_id(),
             case extract_hop_descs(SelectedHashes) of
                 {ok, RealDescs} ->
                     %% RealDescs comes back reversed (farthest hop first, the
                     %% inbound gateway), so the records' next-hop chains must
                     %% follow the same order: IBGW → … → nearest → us.
                     Plaintexts = build_inbound_plaintext_records(
-                        TunnelIds, lists:reverse(SelectedHashes), OurHash, Len
+                        TunnelIds, lists:reverse(SelectedHashes), OurHash, Len, MsgID
                     ),
                     %% Fake record addressed to ourselves: our truncated hash
                     %% prefix with a fresh ephemeral, Noise-N encrypted to our
@@ -198,9 +199,14 @@ do_build_inbound(
                             RealDescs ++ [FakeDesc], Plaintexts, none
                         ),
                     {HopKeys, [_FakeKey]} = lists:split(Len, AllKeys),
-                    MsgID = i2p_i2np:fresh_msg_id(),
                     STBMsg = i2p_i2np:short_tunnel_build(EncRecords),
                     #{hop_pub := IbgwPub, id_hash := IbgwHash} = hd(RealDescs),
+                    i2p_log:debug(inbound_build_dispatch, #{
+                        msg_id => MsgID,
+                        ibgw => IbgwHash,
+                        hops => SelectedHashes,
+                        has_router => i2p_netdb_srv:has_router(IbgwHash)
+                    }),
                     GarlicClove = #{
                         delivery => {router, IbgwHash},
                         type => 25,
@@ -228,22 +234,21 @@ do_build_inbound(
     end.
 
 -doc """
-Process an OutboundTunnelBuildReply (type 26) for one of our pending
-outbound builds.
+Process an OutboundTunnelBuildReply (type 26) for one of our pending builds.
 
 Input: `Msg` — the OTBRM I2NP message; `State` — the manager state.
-Output: the state with the pending build removed and, when every hop
-accepted, the activated tunnel added. Unmatched message IDs and undecodable
-bodies leave the state unchanged.
+Output: the state with the matched pending build removed and, when the reply
+validates, the activated tunnel added. Outbound creators store the build in
+`pending`; inbound creators store it in `pending_in` (the same reply may reach
+us as an OTBRM rather than a returned STB). Unmatched message IDs leave the
+state unchanged.
 """.
 -spec handle_otbrm(map(), i2p_tunnel_srv:tunnel_srv_state()) ->
     i2p_tunnel_srv:tunnel_srv_state().
 handle_otbrm(Msg, State) ->
     MsgID = maps:get(msg_id, Msg, undefined),
-    #{pending := Pending} = State,
+    #{pending := Pending, pending_in := PendingIn} = State,
     case maps:find(MsgID, Pending) of
-        error ->
-            State;
         {ok, Build} ->
             _ = erlang:cancel_timer(maps:get(timer_ref, Build)),
             State0 = State#{pending := maps:remove(MsgID, Pending)},
@@ -252,6 +257,21 @@ handle_otbrm(Msg, State) ->
                     finish_build(Build, Records, State0);
                 error ->
                     State0
+            end;
+        error ->
+            case maps:find(MsgID, PendingIn) of
+                {ok, BuildIn} ->
+                    _ = erlang:cancel_timer(maps:get(timer_ref, BuildIn)),
+                    State0 = State#{pending_in := maps:remove(MsgID, PendingIn)},
+                    case i2p_i2np:decode_outbound_tunnel_build_reply(maps:get(body, Msg)) of
+                        {ok, #{records := Records}} ->
+                            finish_inbound(BuildIn, Records, State0);
+                        error ->
+                            i2p_tunnel_outcome:failed(inbound, invalid),
+                            State0
+                    end;
+                error ->
+                    State
             end
     end.
 
@@ -268,14 +288,25 @@ layers peel cleanly, the activated local inbound tunnel added.
 handle_returned_stb(Msg, State) ->
     MsgID = maps:get(msg_id, Msg),
     #{pending_in := PendingIn} = State,
-    {ok, Build} = maps:find(MsgID, PendingIn),
-    _ = erlang:cancel_timer(maps:get(timer_ref, Build)),
-    State0 = State#{pending_in := maps:remove(MsgID, PendingIn)},
-    case i2p_i2np:decode_short_tunnel_build(maps:get(body, Msg)) of
-        {ok, #{records := Records}} ->
-            finish_inbound(Build, Records, State0);
+    case maps:find(MsgID, PendingIn) of
         error ->
-            State0
+            %% No pending inbound build for this message id: a stale or
+            %% duplicate returned STB. Nothing to activate; do not crash.
+            i2p_log:debug(returned_stb_unmatched, #{msg_id => MsgID}),
+            State;
+        {ok, Build} ->
+            _ = erlang:cancel_timer(maps:get(timer_ref, Build)),
+            State0 = State#{pending_in := maps:remove(MsgID, PendingIn)},
+            case i2p_i2np:decode_short_tunnel_build(maps:get(body, Msg)) of
+                {ok, #{records := Records}} ->
+                    finish_inbound(Build, Records, State0);
+                error ->
+                    %% A returned STB we cannot decode is a build that did not
+                    %% produce a usable tunnel: charge and announce it so the
+                    %% failure is visible instead of being silently dropped.
+                    i2p_tunnel_outcome:failed(inbound, invalid),
+                    State0
+            end
     end.
 
 -doc "A fresh random 32-bit tunnel-ID base for a new build batch.".
@@ -346,16 +377,16 @@ do_build_outbound(SelectedHashes, Base, {ReplyHash, ReplyTunID}, State, Len, Poo
     TunnelIds = [Base + I || I <- lists:seq(0, Len - 1)],
     case extract_hop_descs(SelectedHashes) of
         {ok, HopDescs} ->
+            MsgID = i2p_i2np:fresh_msg_id(),
             %% HopDescs comes back reversed (farthest hop first, the outbound
             %% gateway the STB is delivered to), so the records' next-hop
             %% chains must follow the same order: OBGW → … → OBEP.
             Plaintexts = build_plaintext_records(
-                TunnelIds, lists:reverse(SelectedHashes), ReplyHash, ReplyTunID, Len
+                TunnelIds, lists:reverse(SelectedHashes), ReplyHash, ReplyTunID, Len, MsgID
             ),
             ObepPos = Len - 1,
             {EncRecords, CreatorHops} =
                 i2p_ecies:encrypt_build_records(HopDescs, Plaintexts, ObepPos),
-            MsgID = i2p_i2np:fresh_msg_id(),
             STBMsg = i2p_i2np:short_tunnel_build(EncRecords),
             #{hop_pub := FirstPub, id_hash := FirstHash} = hd(HopDescs),
             GarlicClove = #{
@@ -412,10 +443,10 @@ extract_hop_descs(Hashes) ->
     ).
 
 -spec build_plaintext_records(
-    [0..16#FFFFFFFF], [i2p_crypto:hash()], i2p_crypto:hash(), 0..16#FFFFFFFF, pos_integer()
+    [0..16#FFFFFFFF], [i2p_crypto:hash()], i2p_crypto:hash(), 0..16#FFFFFFFF, pos_integer(), binary()
 ) ->
     [binary()].
-build_plaintext_records(TunnelIds, HopHashes, ReplyHash, ReplyTunID, Len) ->
+build_plaintext_records(TunnelIds, HopHashes, ReplyHash, ReplyTunID, Len, MsgID) ->
     %% For hop i: RecvID = TunnelIds[i], NextID = TunnelIds[i+1], NextHash = HopHashes[i+1]
     %% Last hop (endpoint): NextID/NextHash name the reply path — the gateway
     %% of one of our active inbound tunnels (java: pairedTunnel peer(0) /
@@ -426,7 +457,8 @@ build_plaintext_records(TunnelIds, HopHashes, ReplyHash, ReplyTunID, Len) ->
             case IsEndpoint of
                 true ->
                     i2p_tunnel:build_request_record(RecvID, ReplyTunID, ReplyHash, #{
-                        endpoint => true
+                        endpoint => true,
+                        msg_id => MsgID
                     });
                 false ->
                     NextID = lists:nth(I + 2, TunnelIds),
@@ -484,22 +516,25 @@ finish_build(Build, Records, State) ->
 %%   last hop:      next = us (the creator), tunnel ID 0 like java's inbound
 %%   fake slot:     addressed to us by hash prefix only; contents arbitrary
 -spec build_inbound_plaintext_records(
-    [0..16#FFFFFFFF], [i2p_crypto:hash()], i2p_crypto:hash(), pos_integer()
+    [0..16#FFFFFFFF], [i2p_crypto:hash()], i2p_crypto:hash(), pos_integer(), binary()
 ) ->
     [binary()].
-build_inbound_plaintext_records(TunnelIds, HopHashes, OurHash, Len) ->
+build_inbound_plaintext_records(TunnelIds, HopHashes, OurHash, Len, MsgID) ->
     RecvIds = lists:sublist(TunnelIds, Len),
+    OurRecvID = lists:last(TunnelIds),
     lists:map(
         fun({I, RecvID}) ->
             Gateway = (I =:= 0),
             IsLast = (I =:= Len - 1),
             case IsLast of
                 true ->
-                    i2p_tunnel:build_request_record(RecvID, 0, OurHash, #{gateway => Gateway});
+                    i2p_tunnel:build_request_record(RecvID, OurRecvID, OurHash, #{
+                        gateway => Gateway,
+                        msg_id => MsgID
+                    });
                 false ->
                     NextID = lists:nth(I + 2, TunnelIds),
                     NextHash = lists:nth(I + 2, HopHashes),
-                    Gateway = (I =:= 0),
                     i2p_tunnel:build_request_record(RecvID, NextID, NextHash, #{
                         gateway => Gateway
                     })

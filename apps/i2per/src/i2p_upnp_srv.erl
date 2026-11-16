@@ -8,12 +8,19 @@ and installs (and periodically renews) port mappings for the router's NTCP2
 (TCP) and SSU2 (UDP) listen ports, so a router behind NAT can be reached at
 the gateway's external address when its published RouterAddress names it.
 
-The service opens the pinhole only. It does not discover the gateway's
-external address, does not change `ntcp2_published`, and does not rebuild or
-republish the router's RouterInfo: a reachable RouterAddress still requires
-the operator to set `host` to the external address (and `ntcp2_published` to
-`true`). Without that, `upnp = true` opens a mapping nothing is published
-through.
+After installing the mapping the service asks the gateway for its external
+address (`GetExternalIPAddress`) and hands it to `m:i2p_peer`, which rebuilds
+and republishes the router's RouterInfo over that address. A NATed router
+therefore becomes reachable without the operator setting a `published_host`.
+An explicit `published_host` always wins: the discovered address is recorded
+in `status/0` but does not replace it. `ntcp2_published` is not changed here;
+an operator who has set it to `false` still publishes no NTCP2 address.
+
+Discovery and mapping are attempted whenever `upnp` is enabled, even if a
+`published_host` is configured: the gateway may still need port mappings, and
+the discovered external IP remains visible in `status/0` for diagnosis. When no
+gateway responds, or description/mapping/external-IP steps fail, the failure is
+recorded in `status/0` (`last_error`) and surfaced via counters and events.
 
 Bounded and off by default, like transit and floodfill: a router must be able
 to run with no UPnP traffic at all, and the switch is hot. Instrumentation
@@ -25,9 +32,11 @@ Config: app env `i2per` -> `upnp` (boolean, default false), `upnp_name`
 
 -behaviour(gen_server).
 
--export([start_link/0, stop/0, enabled/0, status/0]).
+-include_lib("kernel/include/logger.hrl").
+
+-export([start_link/0, stop/0, enabled/0, status/0, external_ip/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
--export([parse_locations/1, do_mapping/1, fetch_and_map/1]).
+-export([parse_locations/1, parse_external_ip/1, do_mapping/1, fetch_and_map/1]).
 
 -define(SSDP_ADDR, {239, 255, 255, 250}).
 -define(SSDP_PORT, 1900).
@@ -49,7 +58,9 @@ Config: app env `i2per` -> `upnp` (boolean, default false), `upnp_name`
     internal_ip = undefined :: string() | undefined,
     ports = [] :: [{pos_integer(), string()}],
     timer = undefined :: reference() | undefined,
-    discovered = false :: boolean()
+    discovered = false :: boolean(),
+    external_ip = undefined :: string() | undefined,
+    last_error = undefined :: term()
 }).
 
 -spec enabled() -> boolean().
@@ -77,6 +88,10 @@ status() ->
         Pid -> gen_server:call(Pid, status)
     end.
 
+-spec external_ip() -> string() | undefined.
+external_ip() ->
+    maps:get(external_ip, status(), undefined).
+
 -spec init([]) -> {ok, #state{}}.
 init([]) ->
     _ = inets:start(),
@@ -101,9 +116,14 @@ init([]) ->
 handle_call(status, _From, St) ->
     {reply,
         #{
+            running => true,
             enabled => St#state.enabled,
             discovered => St#state.discovered,
-            control_url => St#state.control_url
+            control_url => St#state.control_url,
+            mapping_control_url => St#state.mapping_control_url,
+            external_ip => St#state.external_ip,
+            ports => St#state.ports,
+            last_error => St#state.last_error
         },
         St};
 handle_call(_Req, _From, St) ->
@@ -130,7 +150,13 @@ handle_info(discover_timeout, St) ->
             [] ->
                 catch i2p_counters:add(upnp_mapping_lost, 1),
                 catch i2p_events:notify({upnp_mapping_lost, no_gateway}),
-                St2;
+                logger:warning("UPnP discovery found no gateway (SSDP timeout)", #{}),
+                St2#state{
+                    discovered = false,
+                    control_url = undefined,
+                    external_ip = undefined,
+                    last_error = no_gateway
+                };
             _ ->
                 fetch_and_map(St2)
         end,
@@ -188,8 +214,17 @@ configured_ports() ->
             {ok, P} when is_integer(P), P > 0 -> [{P, "TCP"} | Ports];
             _ -> Ports
         end,
-    case application:get_env(i2per, ssu2_port) of
-        {ok, P2} when is_integer(P2), P2 > 0 -> [{P2, "UDP"} | Ports1];
+    SSU2Port =
+        case application:get_env(i2per, ssu2_port) of
+            {ok, P2} when is_integer(P2), P2 > 0 -> P2;
+            _ ->
+                case application:get_env(i2per, port) of
+                    {ok, P3} when is_integer(P3), P3 > 0 -> P3;
+                    _ -> 0
+                end
+        end,
+    case SSU2Port of
+        P4 when is_integer(P4), P4 > 0 -> [{P4, "UDP"} | Ports1];
         _ -> Ports1
     end.
 
@@ -199,11 +234,12 @@ discover(St) ->
             Msg = ssdp_search(),
             _ = gen_udp:send(Sock, ?SSDP_ADDR, ?SSDP_PORT, Msg),
             erlang:send_after(?DISCOVER_TIMEOUT_MS, self(), discover_timeout),
-            St#state{socket = Sock};
-        {error, _} ->
+            St#state{socket = Sock, last_error = undefined};
+        {error, Reason} ->
             catch i2p_counters:add(upnp_mapping_refused, 1),
+            logger:warning("UPnP discovery socket open failed: ~p", [Reason]),
             TRef = erlang:send_after(?RENEW_INTERVAL_MS, self(), renew),
-            St#state{timer = TRef}
+            St#state{timer = TRef, last_error = {discover_socket, Reason}}
     end.
 
 ssdp_search() ->
@@ -239,13 +275,18 @@ fetch_and_map(St) ->
                     catch i2p_counters:add(upnp_mapping_discovered, 1),
                     catch i2p_events:notify({upnp_mapping_discovered, Loc}),
                     St2 = St#state{
-                        control_url = ControlUrl, service_type = SvcType, discovered = true
+                        control_url = ControlUrl,
+                        service_type = SvcType,
+                        discovered = true,
+                        last_error = undefined
                     },
-                    do_mapping(St2);
+                    St3 = do_mapping(St2),
+                    discover_external_ip(St3);
                 {error, Reason} ->
                     catch i2p_counters:add(upnp_mapping_refused, 1),
                     catch i2p_events:notify({upnp_mapping_lost, Reason}),
-                    St
+                    logger:warning("UPnP gateway description/mapping setup failed: ~p", [Reason]),
+                    St#state{discovered = false, last_error = {description, Reason}}
             end
     end.
 
@@ -326,23 +367,27 @@ do_mapping(St) ->
                 V
         end,
     St2 = St#state{internal_ip = IP},
-    {Failed, AnySucceeded} =
+    {Failed, AnySucceeded, LastReason} =
         lists:foldl(
-            fun({Port, Proto}, {AccFailed, AccSucceeded}) ->
+            fun({Port, Proto}, {AccFailed, AccSucceeded, AccReason}) ->
                 Body = add_port_mapping_body(Port, Proto, IP, St#state.name, ST),
                 Action = ST ++ "#AddPortMapping",
                 case soap_request(CU, Action, Body) of
                     {ok, _} ->
                         catch i2p_counters:add(upnp_mapping_renewed, 1),
                         catch i2p_events:notify({upnp_mapping_renewed, Port, Proto}),
-                        {AccFailed, true};
+                        {AccFailed, true, AccReason};
                     {error, Reason} ->
                         catch i2p_counters:add(upnp_mapping_refused, 1),
                         catch i2p_events:notify({upnp_mapping_refused, Port, Proto, Reason}),
-                        {true, AccSucceeded}
+                        logger:warning(
+                            "UPnP AddPortMapping refused for ~p/~s: ~p",
+                            [Port, Proto, Reason]
+                        ),
+                        {true, AccSucceeded, {mapping_refused, Port, Proto, Reason}}
                 end
             end,
-            {false, false},
+            {false, false, undefined},
             St#state.ports
         ),
     St3 =
@@ -351,19 +396,102 @@ do_mapping(St) ->
             false -> St2
         end,
     case Failed of
-        true ->
-            %% The gateway refused or lost the mapping (e.g. it rebooted or
-            %% moved): drop the cached control URL and the accumulated SSDP
-            %% locations so the next renew tick rediscovers from scratch.
+        true when AnySucceeded =:= false ->
+            %% No mapping could be created; drop cached discovery so next renew
+            %% rediscovers from scratch.
             St3#state{
                 control_url = undefined,
                 locations = [],
                 discovered = false,
-                internal_ip = undefined
+                internal_ip = undefined,
+                last_error = LastReason
             };
+        true ->
+            %% Partial failure: keep the successful mappings/control URL but
+            %% record the last refusal for diagnosis.
+            St3#state{last_error = LastReason};
         false ->
             St3
     end.
+
+discover_external_ip(St) ->
+    CU = St#state.control_url,
+    ST = St#state.service_type,
+    case CU of
+        undefined ->
+            St;
+        _ ->
+            Body = get_external_ip_body(ST),
+            Action = ST ++ "#GetExternalIPAddress",
+            Headers = [
+                {"SOAPAction", "\"" ++ Action ++ "\""},
+                {"Content-Type", "text/xml; charset=\"utf-8\""}
+            ],
+            case httpc:request(post, {CU, Headers, "text/xml", Body}, [{timeout, 5000}], []) of
+                {ok, {{_, Code, _}, _, Resp}} when Code >= 200, Code < 300 ->
+                    case parse_external_ip(Resp) of
+                        {ok, IP} ->
+                            %% Learn the gateway's external address into the
+                            %% running router's published RouterInfo when the
+                            %% operator has not pinned one (i2pd parity). The
+                            %% renew tick runs every 20 minutes; an unchanged
+                            %% address has nothing to rebuild, and a changed one
+                            %% must move the published address with it.
+                            St2 =
+                                case St#state.external_ip of
+                                    IP ->
+                                        St;
+                                    _ ->
+                                        _ = (catch i2p_peer:apply_upnp_external_ip(IP)),
+                                        St#state{external_ip = IP}
+                                end,
+                            case St2#state.last_error of
+                                {external_ip, _} -> St2#state{last_error = undefined};
+                                _ -> St2
+                            end;
+                        error ->
+                            logger:warning(
+                                "UPnP GetExternalIPAddress response missing NewExternalIPAddress",
+                                #{}
+                            ),
+                            St#state{last_error = {external_ip, missing_field}}
+                    end;
+                {ok, {{_, Code, _}, _, _Resp}} ->
+                    logger:warning("UPnP GetExternalIPAddress failed with HTTP ~p", [Code]),
+                    St#state{last_error = {external_ip, {http_status, Code}}};
+                {error, Reason} ->
+                    logger:warning("UPnP GetExternalIPAddress request failed: ~p", [Reason]),
+                    St#state{last_error = {external_ip, Reason}}
+            end
+    end.
+
+-doc "Extract `NewExternalIPAddress` from a `GetExternalIPAddress` SOAP response.".
+-spec parse_external_ip(binary() | string()) -> {ok, string()} | error.
+parse_external_ip(Body) ->
+    case
+        re:run(Body, "<NewExternalIPAddress>([^<]+)</NewExternalIPAddress>", [
+            {capture, all_but_first, list}
+        ])
+    of
+        %% One match, one capture: `re:run/3` returns the captures flat unless
+        %% `global` is set, and the same shape whether `Body` is a binary or a
+        %% string as `httpc` returns it.
+        {match, [IP]} -> {ok, string:trim(IP)};
+        _ -> error
+    end.
+
+get_external_ip_body(ServiceType) ->
+    iolist_to_binary([
+        "<?xml version=\"1.0\"?>",
+        "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\">",
+        "<s:Body>",
+        "<u:GetExternalIPAddress xmlns:u=\"",
+        ServiceType,
+        "\">",
+        "</u:GetExternalIPAddress>",
+        "</s:Body>",
+        "</s:Envelope>"
+    ]).
 
 add_port_mapping_body(Port, Proto, IP, Name, ServiceType) ->
     iolist_to_binary([

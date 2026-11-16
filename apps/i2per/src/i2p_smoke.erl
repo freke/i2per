@@ -165,13 +165,52 @@ report(Opts) ->
         OwnHash = i2p_peer:router_hash(),
         Status = i2p_peer:status(),
         Growth = erlang:max(0, Ri1 - Ri0),
+        %% Local tunnels this router has built or is actively carrying: the
+        %% outbound and inbound maps are the tunnels we created, as opposed to
+        %% `transit`, which is traffic we relay for others. A NATed router can
+        %% build outbound tunnels but never transit or inbound ones, so a
+        %% smoke report that only counted transit could not distinguish "no
+        %% demand" from "undialable".
+        TunnelsActive =
+            map_size(maps:get(tunnels, Trans, #{})) +
+                map_size(maps:get(inbound, Trans, #{})),
+        Counters = i2p_counters:snapshot(),
+        TunnelsBuiltInbound = maps:get(tunnels_built_inbound, Counters, 0),
+        TunnelsBuiltOutbound = maps:get(tunnels_built_outbound, Counters, 0),
+        TunnelsBuilt = TunnelsBuiltInbound + TunnelsBuiltOutbound,
+        TunnelsFailedInbound =
+            maps:get(tunnels_failed_inbound_timeout, Counters, 0) +
+                maps:get(tunnels_failed_inbound_rejected, Counters, 0) +
+                maps:get(tunnels_failed_inbound_invalid, Counters, 0),
+        TunnelsFailedOutbound =
+            maps:get(tunnels_failed_outbound_timeout, Counters, 0) +
+                maps:get(tunnels_failed_outbound_rejected, Counters, 0) +
+                maps:get(tunnels_failed_outbound_invalid, Counters, 0),
+        Ssu2Sessions =
+            maps:get(sessions, i2p_ssu2_sup:rtt_summary(), 0),
         #{
             <<"window_ms">> => WindowMs,
             <<"peers">> => connected_count(OwnHash, Status),
             <<"dialed">> => i2p_peer:dialed(),
             <<"netdb_router_info_growth">> => Growth,
             <<"floodfill_store_accepts">> => Growth,
-            <<"transit_relayed_tunnels">> => map_size(maps:get(transit, Trans, #{}))
+            <<"transit_relayed_tunnels">> => map_size(maps:get(transit, Trans, #{})),
+            <<"tunnels_built">> => TunnelsBuilt,
+            <<"tunnels_built_local">> => TunnelsBuilt,
+            <<"local_tunnels_built">> => TunnelsBuilt,
+            <<"tunnels_created">> => TunnelsBuilt,
+            <<"tunnels_built_inbound">> => TunnelsBuiltInbound,
+            <<"tunnels_built_outbound">> => TunnelsBuiltOutbound,
+            <<"tunnels_failed_inbound">> => TunnelsFailedInbound,
+            <<"tunnels_failed_outbound">> => TunnelsFailedOutbound,
+            <<"tunnels_failed_inbound_timeout">> => maps:get(tunnels_failed_inbound_timeout, Counters, 0),
+            <<"tunnels_active">> => TunnelsActive,
+            <<"tunnels_active_local">> => TunnelsActive,
+            <<"local_tunnels_active">> => TunnelsActive,
+            <<"active_tunnels">> => TunnelsActive,
+            <<"ssu2_sessions">> => Ssu2Sessions,
+            <<"ssu2_session_count">> => Ssu2Sessions,
+            <<"ssu2_sessions_count">> => Ssu2Sessions
         }
     after
         ok = shutdown()

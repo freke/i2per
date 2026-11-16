@@ -180,7 +180,7 @@ Output: the 154-byte plaintext record.
     0..16#FFFFFFFF,
     0..16#FFFFFFFF,
     i2p_crypto:hash(),
-    #{gateway => boolean(), endpoint => boolean(), options => binary()}
+    #{gateway => boolean(), endpoint => boolean(), options => binary(), msg_id => binary()}
 ) -> binary().
 build_request_record(RecvTunnelID, NextTunnelID, NextRouterHash, Opts) when
     byte_size(NextRouterHash) =:= 32
@@ -198,7 +198,12 @@ build_request_record(RecvTunnelID, NextTunnelID, NextRouterHash, Opts) when
                 false -> 0
             end,
     RequestTime = (erlang:system_time(second) div 60) band 16#FFFFFFFF,
-    MsgID = crypto:strong_rand_bytes(4),
+    MsgID =
+        case maps:get(msg_id, Opts, undefined) of
+            undefined -> crypto:strong_rand_bytes(4);
+            <<_:32>> = M -> M;
+            M when is_integer(M) -> <<M:32/big>>
+        end,
     <<RecvTunnelID:32/big, NextTunnelID:32/big, NextRouterHash/binary, Flag0:8, 0:16, 0:8,
         RequestTime:32/big, 600:32/big, MsgID/binary, Options/binary,
         (options_padding(byte_size(Options)))/binary>>.
@@ -625,7 +630,7 @@ aes_ecb_decrypt(Key, <<Block:16/binary>>) ->
 %% encryption type, and a transit record whose next hop is our own hash.
 decode_record(Plain, Ck1, Index, Hf, OurIdHash) ->
     <<RecvID:32/big, NextID:32/big, NextHash:32/binary, Flag:8, _MoreFlags:16, EncType:8,
-        _ReqTime:32, _ReqExp:32, _MsgID:32/binary, _Rest/binary>> = Plain,
+        _ReqTime:32, _ReqExp:32, SendMsgID:4/binary, _Rest/binary>> = Plain,
     IsGW = (Flag band 16#80) =/= 0,
     IsEP = (Flag band 16#40) =/= 0,
     case {EncType =:= 0, IsEP orelse NextHash =/= OurIdHash} of
@@ -644,6 +649,7 @@ decode_record(Plain, Ck1, Index, Hf, OurIdHash) ->
                 record_index => Index,
                 recv_tunnel_id => RecvID,
                 next_tunnel_id => NextID,
+                send_msg_id => SendMsgID,
                 next_hash => NextHash,
                 layer_enc_type => EncType,
                 is_gateway => IsGW,
@@ -824,7 +830,7 @@ parse_delivery_instructions(<<Flag:8, Rest/binary>>, FragMap, Acc) ->
                         last => Last,
                         data => FragData
                     },
-                    FragMap1 = add_fragment(FragMap, MsgID, FragNum, FragData),
+                    FragMap1 = add_fragment(FragMap, MsgID, FragNum, FragData, Last),
                     parse_delivery_instructions(Rem, FragMap1, [Fragment | Acc]);
                 _ ->
                     error
@@ -881,7 +887,7 @@ first_fragment(
     true
 ) ->
     Fragment = fragment_map(Delivery, Extra, MsgID, FlagLast, FragData),
-    {ok, Fragment, Rem, add_fragment(FragMap, MsgID, 0, FragData)};
+    {ok, Fragment, Rem, add_fragment(FragMap, MsgID, 0, FragData, FlagLast)};
 first_fragment(
     <<_Size:16/big, FragData:_Size/binary, Rem/binary>>, FragMap, Delivery, Extra, _FlagLast, false
 ) ->
@@ -904,10 +910,15 @@ fragment_map(Delivery, Extra, MsgID, Last, Data) ->
     }).
 
 %% add_fragment/4 — add a fragment to the reassembly map.
-add_fragment(FragMap, MsgID, FragNum, Data) ->
+add_fragment(FragMap, MsgID, FragNum, Data, Last) ->
     MsgFrags = maps:get(MsgID, FragMap, #{}),
     MsgFrags1 = MsgFrags#{FragNum => Data},
-    FragMap#{MsgID => MsgFrags1}.
+    MsgFrags2 =
+        case Last of
+            true -> MsgFrags1#{last => FragNum};
+            false -> MsgFrags1
+        end,
+    FragMap#{MsgID => MsgFrags2}.
 
 %% random_nonzero_padding/1 — generate random nonzero bytes for padding.
 random_nonzero_padding(N) when N =< 0 ->

@@ -211,8 +211,10 @@ built(Counters) ->
 failed(Counters) ->
     counter(Counters, tunnels_failed_inbound_invalid) +
         counter(Counters, tunnels_failed_inbound_rejected) +
+        counter(Counters, tunnels_failed_inbound_timeout) +
         counter(Counters, tunnels_failed_outbound_invalid) +
-        counter(Counters, tunnels_failed_outbound_rejected).
+        counter(Counters, tunnels_failed_outbound_rejected) +
+        counter(Counters, tunnels_failed_outbound_timeout).
 
 counter(Counters, Name) -> maps:get(Name, Counters, 0).
 

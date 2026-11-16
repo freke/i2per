@@ -215,6 +215,35 @@ counters() ->
         %% is blocked", which is the one an operator can act on. See #1Q4JREN.
         ssu2_dials_parked,
 
+        %% %%%%% SSU2 datagrams the socket refused %%%%%
+        %%
+        %% **`gen_udp:send/4` returned an error, or raised on the endpoint.**
+        %%
+        %% A send can fail for an endpoint a peer asserted and cannot be reached,
+        %% which is routine and needs no action -- the session's own loss recovery
+        %% covers it. But it also fails when the *listener's own bind address*
+        %% cannot source remote traffic at all: a socket bound to `127.0.0.1` is
+        %% refused a datagram addressed to any non-loopback peer with `einval`
+        %% before it reaches the wire, so every outbound handshake retransmits to
+        %% its budget and dies. Until this counter existed that case was
+        %% indistinguishable from a silent remote, because the send path discarded
+        %% the error tuple (see #G6VD536).
+        %%
+        %% The total is the number of datagrams lost, not the number of peers: a
+        %% handshake that retransmits onto a broken send path counts once per
+        %% attempt. The warning recorded beside it carries the endpoint and the
+        %% reason, which is what tells the two causes above apart.
+        ssu2_send_errors,
+
+        %% %%%%% SSU2 handshakes that ran out of retransmits %%%%%
+        %%
+        %% **An outbound SSU2 handshake exhausted its retransmit budget without
+        %% establishing.** Routine on a live network: the peer may be offline,
+        %% firewalled, or behind a NAT that never answers. Counted once per
+        %% attempt, split by phase in the accompanying debug line. No crash
+        %% report is raised for it (see `m:i2p_ssu2_conn`).
+        ssu2_handshake_timeout,
+
         %% %%%%% Dials that stopped reporting %%%%%
         %%
         %% **A peer had to be released from `connecting` because its dial never
@@ -449,6 +478,16 @@ counters() ->
         netdb_replications_sent,
         netdb_replications_suppressed_no_token,
 
+        %% %%%%% NetDb exploration %%%%%
+        %%
+        %% One per periodic exploration pass: a re-run of the boot floodfill
+        %% discovery that dials up to three eligible floodfills from the current
+        %% NetDb and queues exploratory RouterInfo lookups toward them. The
+        %% boot kick fires once; this is the steady-state growth path that keeps
+        %% a long-running router from sitting at its reseed bundle. Bounded by
+        %% the three-floodfill candidate set and the peer manager's dial cap.
+        netdb_explorations,
+
         %% %%%%% Tunnel lifecycle %%%%%
         %%
         %% Cumulative since router start, and **not** a ratio: the ratio is the
@@ -471,8 +510,10 @@ counters() ->
         tunnels_built_outbound,
         tunnels_failed_inbound_invalid,
         tunnels_failed_inbound_rejected,
+        tunnels_failed_inbound_timeout,
         tunnels_failed_outbound_invalid,
         tunnels_failed_outbound_rejected,
+        tunnels_failed_outbound_timeout,
         tunnels_expired_inbound,
         tunnels_expired_outbound,
 

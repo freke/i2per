@@ -62,6 +62,7 @@ missing_sections_render_na_test() ->
             <<"tunnels outbound">>,
             <<"tunnels inbound">>,
             <<"transit tunnels">>,
+            <<"tunnels created">>,
             <<"netdb router infos">>,
             <<"netdb leasesets">>,
             <<"SAM sessions">>,

@@ -20,7 +20,7 @@ convention.
 -define(DEFAULT_INTERVAL_MS, 60_000).
 
 -doc "Start the addressbook publisher with parsed options.".
--spec start_link(map()) -> {ok, pid()} | {error, term()}.
+-spec start_link(map()) -> {ok, pid()} | ignore | {error, term()}.
 start_link(Opts) ->
     gen_server:start_link({local, ?MODULE}, ?MODULE, [Opts], []).
 

@@ -235,7 +235,7 @@ inbound_completes_into_exploratory_in_map(_Config) ->
             pool => exploratory,
             timer_ref => make_ref()
         }),
-        ReturnedMsg = i2p_i2np:short_tunnel_build(FinalRecords),
+        ReturnedMsg = i2p_i2np:outbound_tunnel_build_reply(FinalRecords),
         i2p_tunnel_srv ! {i2np, self(), HopHash, ReturnedMsg#{msg_id := MsgID}},
 
         #{pending_in := PendingIn, inbound := Inbound, exploratory_in := ExploratoryIn} =

@@ -280,12 +280,12 @@ boot_router_info_carries_caps(Config) ->
         ?assertMatch({ok, _}, i2p_router_info:parse(i2p_router_info:to_binary(RI))),
         [Addr] = i2p_router_info:addresses(RI),
         ?assertEqual(<<"4">>, maps:get(<<"caps">>, maps:get(options, Addr))),
-        %% The router-level caps must be a spec-valid string; with the
-        %% `allow_private_host` opt-out and default bandwidth class L this is
-        %% the unreachable/non-floodfill form `UL`.
+        %% The router-level caps must be a spec-valid string. With
+        %% `allow_private_host` no longer gating reachability (#JNJ3AB6) and
+        %% no measurement contradicting it yet, the default form is `RL`.
         RouterCaps = maps:get(<<"caps">>, i2p_router_info:options(RI)),
         ?assert(i2p_router_info:validate_caps(RouterCaps)),
-        ?assertEqual(<<"UL">>, RouterCaps)
+        ?assertEqual(<<"RL">>, RouterCaps)
     after
         application:stop(?APP),
         application:unset_env(?APP, data_dir),
@@ -919,13 +919,19 @@ smoke_report_carries_four_observables(Config) ->
             <<"dialed">> := Dialed,
             <<"netdb_router_info_growth">> := Growth,
             <<"floodfill_store_accepts">> := LegacyGrowth,
-            <<"transit_relayed_tunnels">> := Transit
+            <<"transit_relayed_tunnels">> := Transit,
+            <<"tunnels_built">> := TunnelsBuilt,
+            <<"tunnels_active">> := TunnelsActive,
+            <<"ssu2_sessions">> := Ssu2Sessions
         } = Rep,
         ?assert(is_integer(Peers)),
         ?assert(is_integer(Dialed)),
         ?assert(is_integer(Growth)),
         ?assertEqual(Growth, LegacyGrowth),
-        ?assert(is_integer(Transit))
+        ?assert(is_integer(Transit)),
+        ?assert(is_integer(TunnelsBuilt)),
+        ?assert(is_integer(TunnelsActive)),
+        ?assert(is_integer(Ssu2Sessions))
     after
         application:unset_env(?APP, data_dir),
         application:unset_env(?APP, seeds),

@@ -156,9 +156,9 @@ offline_snapshot(_Config) ->
 offline_page(_Config) ->
     Port = start_status(),
     {Status, CT, Body} = http_get(Port, "/"),
-    ?assertEqual(503, Status),
+    ?assertEqual(200, Status),
     ?assert(lists:prefix("text/html", CT)),
-    ?assertNotEqual(nomatch, binary:match(Body, <<"router offline">>)).
+    ?assertNotEqual(nomatch, binary:match(Body, <<"<div id=\"app\"">>)).
 
 %%% %%%%% %%% A live router on this node %%%%% %%%
 
@@ -281,7 +281,7 @@ listener_is_restarted_after_dying(_Config) ->
     %% port stayed closed and httpc returned `{error, econnrefused}` — which the
     %% listener's own request path raises on, so this assertion is the regression.
     ?assertEqual(503, status(Port, "/status.json")),
-    ?assertEqual(503, status(Port, "/")).
+    ?assertEqual(200, status(Port, "/")).
 
 %% The snapshot server is what the listener asks for data, so while it is gone the
 %% endpoints must answer 503 rather than crash into a 500. This is the state the
@@ -294,7 +294,7 @@ endpoints_answer_503_while_snapshot_server_is_down(_Config) ->
     ok = i2p_ct_helpers:await(
         fun() -> status(Port, "/status.json") =:= 503 end, 10000
     ),
-    ?assertEqual(503, status(Port, "/")).
+    ?assertEqual(200, status(Port, "/")).
 
 %% And the server comes back on its own, being `permanent`.
 snapshot_server_is_restarted_after_dying(_Config) ->

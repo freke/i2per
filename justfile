@@ -340,6 +340,28 @@ doc:
 shell:
     rebar3 shell
 
+# Run i2per on the live network with the status UI enabled.
+#
+# The shipped `config/sys.config` is opt-in and offline, so this recipe boots a
+# generated copy instead: `scripts/make-run-config.escript` sets
+# `live_network = true`, `seeds = []`, `reseed = #{enabled => true}`,
+# `ssu2 = prefer_udp` (so both the NTCP2 TCP listener and the SSU2 UDP
+# listener bind) and a tunnel-pool target, and carries every other key over
+# unchanged. Cowboy serves the built Svelte app, so there is no dev server to
+# start; open the address the recipe prints.
+run:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    escript scripts/make-run-config.escript config/sys.config /tmp/i2per-run.config
+    erl -noshell -config /tmp/i2per-run -sname i2per -pa _build/default/lib/*/ebin \
+      -eval 'application:ensure_all_started(i2per), application:ensure_all_started(i2per_status), io:format("~n=== i2per_status backend ===~n  http://~s:~p/~n~n", [inet:ntoa(application:get_env(i2per_status, listen_host, {127, 0, 0, 1})), application:get_env(i2per_status, port, 7662)]), receive after infinity -> ok end.' \
+      > /tmp/i2per-run.log 2>&1 &
+    backend=$!
+    trap 'kill "$backend" 2>/dev/null' EXIT INT TERM
+    echo "i2per starting live (logs: /tmp/i2per-run.log)"
+    echo "status UI: http://127.0.0.1:7662/  (served by Cowboy)"
+    wait "$backend"
+
 # %%%%% clean: derived state, and evidence %%%%%
 #
 # Two recipes, because `_build` holds two kinds of thing and only one of them is

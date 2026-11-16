@@ -28,7 +28,8 @@ Block = i2p_peertest:block(1, 0, 0, RouterHash, 2, Nonce, Timestamp, Port, Ip, S
     is_bob_reject/1,
     is_charlie_reject/1,
     is_reject/1,
-    result/3
+    result/3,
+    observed_address/2
 ]).
 
 -export_type([address_type/0, result/0, reject/0, rung/0, reason/0]).
@@ -269,3 +270,44 @@ result(reject, _S5, _S7) -> {unknown, no_charlie_report};
 result(accept, false, false) -> {unknown, no_charlie_report};
 result(accept, true, _S7) -> {reachable, undefined};
 result(accept, false, true) -> {introducer_only, punch_not_delivered}.
+
+-doc """
+Charlie's view of our own endpoint, taken from a peer-test message 7.
+
+Message 7 carries an Address block (type 13) holding the IP and port the tested
+peer saw message 6 arrive from — our externally visible SSU2 endpoint, not the
+endpoint we asserted in the PeerTest block. It is the only peer-test field that
+reports the outside view, and therefore the source for external-address
+discovery when UPnP and a pinned `published_host` are both absent.
+
+Input: the decoded blocks of message 7; the address type being tested.
+Output: `{ok, IpBytes, Port}` when an Address block of the expected family
+carries a usable port; `none` otherwise. A port below 1024 is refused: an SSU2
+endpoint the network can dial sits above the reserved range, so a low one is a
+malformed or hostile observation rather than a mapping worth publishing.
+
+Publicness is deliberately *not* checked here. That is a policy decision
+(`m:i2p_addr_policy`), applied by the peer manager where the live-network
+setting is known; keeping it out of the codec lets a loopback test bed exercise
+the path.
+""".
+-spec observed_address([i2p_ssu2:block()], address_type()) ->
+    {ok, binary(), 1024..65535} | none.
+observed_address(Blocks, AddrType) ->
+    ExpectedSize =
+        case AddrType of
+            ipv6 -> 16;
+            ipv4 -> 4
+        end,
+    case lists:keyfind(address, 1, Blocks) of
+        {address, Port, Ip} when
+            is_integer(Port),
+            Port >= 1024,
+            Port =< 65535,
+            is_binary(Ip),
+            byte_size(Ip) =:= ExpectedSize
+        ->
+            {ok, Ip, Port};
+        _ ->
+            none
+    end.

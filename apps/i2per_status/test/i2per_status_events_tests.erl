@@ -53,6 +53,7 @@ bus_event_shapes() ->
         {sam_session_closed, <<"sid">>},
         {peertest_result, ipv4, {reachable, undefined}},
         {reachability, ssu2, firewalled},
+        {external_address, ipv4, {<<203, 0, 113, 7>>, 40000}},
         {ssu2_block_unhandled, some_block_kind},
         {db_store_not_stored, unparseable_router_info_data},
         {lookup_failed, crypto:strong_rand_bytes(32), lease, no_answer},

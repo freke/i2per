@@ -183,16 +183,24 @@ charlie_responder_peertest(_Config) ->
     {ok, Packet} = i2p_ssu2:encode_peertest(CBik, 0, Dst, Src, [Block]),
     {ok, Sock} = gen_udp:open(0, [binary]),
     ok = gen_udp:send(Sock, {127, 0, 0, 1}, CPort, Packet),
-    Reply =
+    Datagram =
         i2p_ct_helpers:wait_msg(
             fun
-                ({udp, S, _IP, _RPort, Datagram}) when S =:= Sock -> {true, Datagram};
+                ({udp, S, _IP, _RPort, Data}) when S =:= Sock -> {true, Data};
                 (_) -> false
             end,
             ?DATA_WINDOW
         ),
-    {ok, #{blocks := [{peertest, 7, _Code, _Flags, _Hash, 2, Nonce, _Ts, _Port, _Ip, _Sig}]}} =
-        i2p_ssu2:decode_peertest(CBik, Reply),
+    %% Message 7 carries Alice's outside view of her own endpoint: the address
+    %% block must name the UDP source of message 6 (our socket), not the
+    %% endpoint Alice asserted in her PeerTest block (#7ZVJ155).
+    {ok, #{
+        blocks := [
+            {peertest, 7, _Code, _Flags, _Hash, 2, Nonce, _Ts, _Port, _Ip, _Sig},
+            {address, AlicePort, <<127, 0, 0, 1>>}
+        ]
+    }} = i2p_ssu2:decode_peertest(CBik, Datagram),
+    {ok, AlicePort} = inet:port(Sock),
     CPort = i2p_ssu2_listener:port(Listener),
     gen_udp:close(Sock),
     ok.
@@ -464,7 +472,7 @@ full_seven_message_peertest_loopback(_Config) ->
         ok = i2p_ssu2_conn:send_router_info(AlicePid, 0, AliceRIBlock),
         ok = i2p_ssu2_conn:initiate_peertest(AlicePid, BobHash, AlicePort, Ip),
 
-        ok = observe_for_result(?RELAY_WINDOW)
+        ok = observe_for_result(?RELAY_WINDOW, Ip, AlicePort)
     after
         catch i2p_peertest_coord:stop(Coord),
         gen_event:delete_handler(i2p_events, i2p_events_tests_collector, []),
@@ -816,7 +824,13 @@ assert_intro_key(RIData, CIntroKey) ->
 
 %% Collect during the settle window and report the trace on failure, both for
 %% the passing assert and for diagnosing a missing result.
-observe_for_result(Timeout) ->
+%%
+%% Two events are awaited, in the order the session emits them: the reachable
+%% result, then Charlie's view of our endpoint from message 7's Address block.
+%% The second is the whole point of the extra observation window — without it
+%% a NATed router has no way to learn the mapped port (#7ZVJ155) — so a test
+%% that only checks the verdict would pass while discovery silently broke.
+observe_for_result(Timeout, ExpectedIp, ExpectedPort) ->
     try
         i2p_ct_helpers:wait_msg(
             %% Message 5 arrived: Charlie reached us directly — the punch
@@ -824,6 +838,23 @@ observe_for_result(Timeout) ->
             fun
                 ({peertest_result, ipv4, {reachable, undefined}}) ->
                     {true, ok};
+                (_) ->
+                    false
+            end,
+            Timeout
+        ),
+        i2p_ct_helpers:wait_msg(
+            %% Charlie saw message 6 arrive from the address Alice's listener
+            %% is bound to. An observation of any other endpoint is a bug in
+            %% the Address block, not a slow message, so report it rather than
+            %% waiting out the deadline.
+            fun
+                ({external_address, ipv4, Observed}) when
+                    Observed =:= {ExpectedIp, ExpectedPort}
+                ->
+                    {true, ok};
+                ({external_address, ipv4, Other}) ->
+                    erlang:error({unexpected_external_address, Other});
                 (_) ->
                     false
             end,

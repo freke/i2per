@@ -44,8 +44,15 @@ cd "$(dirname "$0")/.."
 # **Only the extension is stripped, not the `_tests` suffix.** Stripping `_tests`
 # as well would turn `i2p_ecies_prop_tests` into `i2p_ecies_prop` -- a module
 # that does not exist, and whose name no longer says which layer it is in.
+#
+# **`_build` is pruned.** An app built from its own directory leaves a copy of
+# every test module under `apps/<app>/_build/.../test/`, and a plain `find`
+# lists those beside the sources. They are the same basenames today, so `sort -u`
+# hides them, but a module deleted from `apps/<app>/test/` can linger in that
+# build tree and be handed to `rebar3 eunit --module=` as a name that no longer
+# exists.
 modules() {
-    find apps -path '*/test/*_tests.erl' \
+    find apps -type d -name _build -prune -o -path '*/test/*_tests.erl' -print \
         | xargs -n1 basename \
         | sed 's|\.erl$||' \
         | sort -u
@@ -79,7 +86,7 @@ emit() {
     unlabelled=$(
         comm -13 \
             <(props | sort) \
-            <(grep -rl 'proper:' apps --include='*_tests.erl' 2>/dev/null \
+            <(grep -rl 'proper:' apps --include='*_tests.erl' --exclude-dir=_build 2>/dev/null \
                 | xargs -n1 basename | sed 's|\.erl$||' | sort -u) \
             || true
     )

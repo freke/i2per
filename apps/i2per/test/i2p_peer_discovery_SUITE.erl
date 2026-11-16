@@ -14,10 +14,12 @@
 -export([init_per_testcase/2, end_per_testcase/2]).
 -export([
     discovery_fills_netdb/1,
+    netdb_floodfill_is_dialed/1,
     answers_inbound_lookup/1,
     delivery_status_replies/1,
     ls2_store_and_lookup/1,
-    floodfill_publish/1
+    floodfill_publish/1,
+    netdb_exploration_runs/1
 ]).
 
 -define(APP, i2per).
@@ -29,10 +31,12 @@ suite() ->
 all() ->
     [
         discovery_fills_netdb,
+        netdb_floodfill_is_dialed,
         answers_inbound_lookup,
         delivery_status_replies,
         ls2_store_and_lookup,
-        floodfill_publish
+        floodfill_publish,
+        netdb_exploration_runs
     ].
 
 %% The cases need the full app (NetDb service included) and nothing else; the
@@ -46,6 +50,7 @@ init_per_testcase(_Case, Config) ->
 end_per_testcase(_Case, _Config) ->
     application:stop(?APP),
     ok = application:unset_env(?APP, live_network),
+    ok = application:unset_env(?APP, floodfill_discovery_delay_ms),
     ok.
 
 %% --------------------------------------------------------------------------
@@ -86,6 +91,32 @@ discovery_fills_netdb(_Config) ->
     after
         i2p_ntcp2_listener:stop(LB),
         i2p_ntcp2_listener:stop(LC)
+    end.
+
+%% --------------------------------------------------------------------------
+%% Boot discovery from a persisted NetDb. A live router started with no
+%% operator seeds must dial the floodfills it already holds: reseed skips a
+%% populated NetDb, so if the kick only queued lookups against peer configs
+%% there would be nothing to dial and the router would sit idle.
+%% --------------------------------------------------------------------------
+
+netdb_floodfill_is_dialed(_Config) ->
+    {A, B, _C} = trio(),
+    {ok, LB} = i2p_ntcp2_listener:listen(0, B, self()),
+    try
+        BRI = ff_ri_at(listen_port(LB), B),
+        BHash = i2p_router_info:hash(BRI),
+        NowMs = erlang:system_time(millisecond),
+        {ok, _} = i2p_netdb_srv:store_binary(i2p_router_info:to_binary(BRI), NowMs),
+        ok = application:set_env(?APP, floodfill_discovery_delay_ms, 0),
+        start_peer(A, []),
+        %% No seeds and no prior connection: the only reason A can dial B is the
+        %% NetDb entry. A's first frame is the queued exploratory lookup.
+        {_CB, {lookup, #{type := exploratory}}} = await_frame(),
+        await_peer_status(BHash, connected),
+        i2p_peer:stop()
+    after
+        i2p_ntcp2_listener:stop(LB)
     end.
 
 %% --------------------------------------------------------------------------
@@ -270,6 +301,21 @@ floodfill_publish(_Config) ->
         i2p_ntcp2_listener:stop(LB),
         i2p_ntcp2_listener:stop(LC)
     end.
+
+%% ---------------------------------------------------------------------------
+%% Periodic NetDb exploration: a pass runs floodfill discovery and is counted.
+%% ---------------------------------------------------------------------------
+netdb_exploration_runs(_Config) ->
+    {A, _B, _C} = trio(),
+    start_peer(A, []),
+    Before = maps:get(netdb_explorations, i2p_counters:snapshot(), 0),
+    i2p_peer:explore(),
+    %% give the gen_server a moment to process the cast
+    timer:sleep(200),
+    After = maps:get(netdb_explorations, i2p_counters:snapshot(), 0),
+    true = After > Before,
+    i2p_peer:stop(),
+    ok.
 
 %% ---------------------------------------------------------------------------
 %% Discovery-suite helpers. Wire receipts use `m:i2p_ct_helpers:wait_msg/2`,

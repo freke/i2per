@@ -441,13 +441,24 @@ ntcp2_sup_children(_LocalSeeds) ->
 ssu2_sup_children(_LocalSeeds = {ok, Local, _Seeds, listen}) ->
     case i2p_identity:ssu2_available() of
         true ->
-            {ok, #{host := Host, port := Port}} =
+            {ok, #{host := _PublishedHost, port := Port}} =
                 i2p_router_info:ssu2_address_options(maps:get(ri, Local)),
+            %% Bind the UDP listener on `listen_host` (defaulting to all
+            %% interfaces) rather than on the published address, so a router
+            %% that publishes a loopback or NATed address can still receive on
+            %% every interface. The published address in the RouterInfo is
+            %% unchanged. (#JNJ3AB6)
+            BindHost =
+                case application:get_env(i2per, listen_host) of
+                    {ok, BH} when is_binary(BH) -> BH;
+                    {ok, BH} when is_list(BH) -> list_to_binary(BH);
+                    _ -> <<"0.0.0.0">>
+                end,
             [
                 #{
                     id => i2p_ssu2_sup,
                     start =>
-                        {i2p_ssu2_sup, start_link, [Host, Port, ssu2_local(Local), i2p_peer]},
+                        {i2p_ssu2_sup, start_link, [BindHost, Port, ssu2_local(Local), i2p_peer]},
                     restart => permanent,
                     shutdown => infinity,
                     type => supervisor,
@@ -832,6 +843,14 @@ resolve_local_from_disk() ->
             Host = application:get_env(i2per, host, <<"127.0.0.1">>),
             Port = application:get_env(i2per, port, 9150),
             {ok, Host1} = validate_host(Host),
+            %% Validate a separately configured published host, if any, so a
+            %% NATed profile fails loudly on a bad value (#JNJ3AB6).
+            case application:get_env(i2per, published_host) of
+                {ok, PH} when is_binary(PH) ->
+                    {ok, _} = validate_host(PH);
+                _ ->
+                    ok
+            end,
             Local = i2p_identity:build_local(Id, Host1, Port, maps:get(sign_seed, Id)),
             {ok, Local, Seeds, listen};
         _ ->

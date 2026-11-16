@@ -10,11 +10,15 @@
 
 -module(i2p_ssu2_e2e_SUITE).
 
+-include_lib("stdlib/include/assert.hrl").
+
 -export([all/0, suite/0]).
 -export([init_per_testcase/2, end_per_testcase/2]).
 -export([
     full_handshake_and_data/1,
     transport_bytes_are_counted/1,
+    failed_send_is_recorded/1,
+    loopback_listener_warns_when_live/1,
     keepalive_roundtrip/1,
     idle_reaps_silent_session/1,
     large_fragmented_message_reassembled/1,
@@ -53,6 +57,8 @@ all() ->
     [
         full_handshake_and_data,
         transport_bytes_are_counted,
+        failed_send_is_recorded,
+        loopback_listener_warns_when_live,
         keepalive_roundtrip,
         idle_reaps_silent_session,
         large_fragmented_message_reassembled,
@@ -84,6 +90,13 @@ init_per_testcase(transport_bytes_are_counted, Config) ->
     %% datagrams that exist are the ones this case sends. The earlier version of
     %% this case used a live peer pair, where all three could, which is what made
     %% its assertions a hope rather than a synchronisation.
+    start_app(Config, 30000);
+init_per_testcase(failed_send_is_recorded, Config) ->
+    start_app(Config, 30000);
+init_per_testcase(loopback_listener_warns_when_live, Config) ->
+    %% The app comes up first with `live_network` at its default, so nothing in
+    %% the tree reaches for the network. The case then sets the flag itself and
+    %% binds a listener directly; the warning under test is that listener's.
     start_app(Config, 30000);
 init_per_testcase(large_fragmented_message_reassembled, Config) ->
     start_app(Config, 30000);
@@ -230,6 +243,62 @@ transport_bytes_are_counted(_Config) ->
     after
         ok = gen_udp:close(Sock),
         ok = i2p_ssu2_listener:stop(Listener)
+    end.
+
+%% A send the socket refuses is recorded rather than discarded.
+%%
+%% Port 0 is not a legal destination, so `gen_udp:send/4` answers `{error,
+%% einval}` deterministically — this is a failure the test controls rather than
+%% one it hopes for. The counter is the total, and the warning is the only place
+%% the endpoint and the reason survive, which is what turns a loopback-bound
+%% listener's silent timeout into something an operator can act on (#G6VD536).
+failed_send_is_recorded(_Config) ->
+    {CPub, CPriv} = i2p_crypto:x25519_keygen(),
+    Bik = crypto:strong_rand_bytes(32),
+    CharlieLocal = #{static_priv => CPriv, static_pub => CPub, intro_key => Bik},
+    {ok, Listener} = i2p_ssu2_listener:listen(<<"127.0.0.1">>, 0, CharlieLocal, self()),
+    Endpoint = {{127, 0, 0, 1}, 0},
+    try
+        #{ssu2_send_errors := Before} = i2p_counters:snapshot(),
+        Lines = i2p_ct_helpers:log_lines_from(fun() ->
+            ok = i2p_ssu2_listener:send(Listener, <<"refused">>, Endpoint),
+            %% A synchronous call after the cast is the barrier that the send
+            %% path ran; the collector's own barrier then covers its line.
+            _ = i2p_ssu2_listener:port(Listener),
+            ok
+        end),
+        #{ssu2_send_errors := After} = i2p_counters:snapshot(),
+        ?assertEqual(Before + 1, After),
+        [Line] = [L || L <- Lines, string:find(L, "SSU2 send failed") =/= nomatch],
+        ?assertNotEqual(nomatch, string:find(Line, "reason=einval")),
+        ?assertNotEqual(nomatch, string:find(Line, "endpoint={{127,0,0,1},0}"))
+    after
+        ok = i2p_ssu2_listener:stop(Listener)
+    end.
+
+%% The boot half of #G6VD536. A live router whose listener is bound to loopback
+%% would spend every outbound handshake retrying into a kernel refusal, and each
+%% of those exits as the same timeout a dead peer produces. The listener names
+%% the real cause once, when it binds, so an operator can fix the configuration
+%% before the first timeout rather than after a burst of them.
+loopback_listener_warns_when_live(_Config) ->
+    {CPub, CPriv} = i2p_crypto:x25519_keygen(),
+    Bik = crypto:strong_rand_bytes(32),
+    Local = #{static_priv => CPriv, static_pub => CPub, intro_key => Bik},
+    ok = application:set_env(?APP, live_network, true),
+    try
+        Lines = i2p_ct_helpers:log_lines_from(fun() ->
+            {ok, Listener} = i2p_ssu2_listener:listen(<<"127.0.0.1">>, 0, Local, self()),
+            i2p_ssu2_listener:stop(Listener),
+            ok
+        end),
+        [Line] = [
+            L
+         || L <- Lines, string:find(L, "SSU2 listener bound to loopback") =/= nomatch
+        ],
+        ?assertNotEqual(nomatch, string:find(Line, "{127,0,0,1}"))
+    after
+        application:unset_env(?APP, live_network)
     end.
 
 %% A well-formed out-of-session PeerTest, which a session-less listener answers

@@ -114,6 +114,7 @@ i2p_peer:stop().
     publish/1,
     publish_floodfills/0,
     apply_upnp_external_ip/1,
+    apply_external_address/2,
     advertise_introducers/1,
     relay_introducers/0,
     send_when_ready/2,
@@ -291,13 +292,49 @@ reachable without a manual `published_host` (#JNJ3AB6).
 apply_upnp_external_ip(Host) when is_list(Host) ->
     apply_upnp_external_ip(list_to_binary(Host));
 apply_upnp_external_ip(Host) when is_binary(Host) ->
-    case application:get_env(i2per, published_host) of
-        {ok, H} when is_binary(H), H =/= <<>> ->
+    case published_host_pinned() of
+        true ->
             %% Operator pinned a published host: do not override.
             ok;
-        _ ->
+        false ->
             gen_server:cast(?MODULE, {apply_upnp_external_ip, Host}),
             ok
+    end.
+
+-doc """
+Apply the endpoint a Charlie reported for this router in an SSU2 peer test.
+
+This is the discovery path that needs neither UPnP nor an operator-pinned
+`published_host` (#7ZVJ155). The address comes from message 7's Address block:
+Charlie's view of where our message 6 arrived from, which is the externally
+mapped IP and port. Rebuilding publishes both, because a NAT may rewrite the
+port as well as the address, and publishing only the IP advertises an endpoint
+no peer can dial.
+
+Nothing is applied while `published_host` is pinned — an explicit operator
+choice always wins over discovery — and a reported endpoint that is not public
+is refused while `live_network` is true, so a peer test run over a private or
+loopback path cannot poison a live RouterInfo.
+
+Input: the observed IP, 4 or 16 bytes in network order; the observed port.
+Output: `ok` — the rebuild and re-announce are queued.
+""".
+-spec apply_external_address(binary(), 1..65535) -> ok.
+apply_external_address(IpBin, Port) when
+    is_binary(IpBin), is_integer(Port), Port >= 1, Port =< 65535
+->
+    case published_host_pinned() of
+        true ->
+            ok;
+        false ->
+            gen_server:cast(?MODULE, {apply_external_address, IpBin, Port}),
+            ok
+    end.
+
+published_host_pinned() ->
+    case application:get_env(i2per, published_host) of
+        {ok, H} when is_binary(H), H =/= <<>> -> true;
+        _ -> false
     end.
 
 -doc """
@@ -516,14 +553,9 @@ handle_cast({publish, PeerHash}, State) ->
 handle_cast(publish_floodfills, State) ->
     {noreply, floodfill_publish(State)};
 handle_cast({apply_upnp_external_ip, Host}, State) ->
-    case maps:get(local, State, undefined) of
-        undefined ->
-            {noreply, State};
-        Local ->
-            NewLocal = i2p_identity:rebuild_with_published_host(Local, Host),
-            State1 = State#{local := NewLocal},
-            {noreply, floodfill_publish(State1)}
-    end;
+    {noreply, publish_external_address(Host, undefined, State)};
+handle_cast({apply_external_address, IpBin, Port}, State) ->
+    {noreply, apply_observed_address(IpBin, Port, State)};
 handle_cast({advertise_introducers, Introducers}, State) ->
     Local = i2p_identity:set_ssu2_introducers(maps:get(local, State), Introducers),
     {noreply, floodfill_publish(State#{local := Local})};
@@ -1000,6 +1032,90 @@ parse_asserted(Host, PortStr) ->
         {ok, Ip} -> {ok, {binary_to_integer(PortStr), i2p_ssu2_conn:ip_bin(Ip)}};
         {error, _} -> error
     end.
+
+%% %%%%% Externally discovered addresses %%%%% %%%
+
+%% A peer test reported where Charlie saw our message 6 arrive. Validate the
+%% observation before it can reach the published RouterInfo: the bytes must be
+%% one of the two address families, the port must be one a listener can sit on,
+%% and on the live network the address must be public. A private or loopback
+%% observation is useful only in a test bed, where `live_network` is false.
+apply_observed_address(IpBin, Port, State) when
+    is_binary(IpBin), is_integer(Port), Port >= 1024, Port =< 65535
+->
+    case byte_size(IpBin) of
+        4 -> publish_observed_address(ip_tuple(IpBin), Port, State);
+        16 -> publish_observed_address(ip_tuple(IpBin), Port, State);
+        _ -> State
+    end;
+apply_observed_address(_IpBin, _Port, State) ->
+    State.
+
+publish_observed_address(Ip, Port, State) ->
+    case live_network() andalso not i2p_addr_policy:public(Ip) of
+        true ->
+            State;
+        false ->
+            publish_external_address(iolist_to_binary(inet:ntoa(Ip)), Port, State)
+    end.
+
+%% Rebuild the RouterInfo over an externally learned host (and, for a peer-test
+%% observation, port) and re-announce it. An address already published is not a
+%% change: rebuilding would only churn the signature and the NetDb entry.
+%%
+%% The no-local-keys case is a manager still booting with no RouterInfo yet;
+%% the discovery is dropped rather than crashing the boot.
+publish_external_address(Host, Port, State) when is_binary(Host), Host =/= <<>> ->
+    case maps:get(local, State, undefined) of
+        undefined ->
+            State;
+        Local ->
+            case endpoint_unchanged(Host, Port, Local) of
+                true ->
+                    State;
+                false ->
+                    NewLocal = i2p_identity:rebuild_with_published_address(Local, Host, Port),
+                    floodfill_publish(State#{local := NewLocal})
+            end
+    end;
+publish_external_address(_Host, _Port, State) ->
+    State.
+
+%% `Port = undefined` means "keep the published port": UPnP moves the host and
+%% maps the same port through, and must not undo a port learned from a peer
+%% test. In that case the endpoint is unchanged when the host alone matches.
+endpoint_unchanged(Host, Port, Local) ->
+    case maps:get(ssu2_addr, Local, undefined) of
+        #{options := Options} ->
+            same_host(maps:get(<<"host">>, Options, undefined), Host) andalso
+                same_port(maps:get(<<"port">>, Options, undefined), Port);
+        _ ->
+            false
+    end.
+
+same_host(Current, Host) when is_binary(Current) ->
+    Current =:= Host orelse
+        case inet:parse_address(binary_to_list(Current)) of
+            {ok, Ip} -> iolist_to_binary(inet:ntoa(Ip)) =:= Host;
+            _ -> false
+        end;
+same_host(_Current, _Host) ->
+    false.
+
+same_port(_Current, undefined) ->
+    true;
+same_port(Current, Port) when is_binary(Current) ->
+    case string:to_integer(binary_to_list(Current)) of
+        {N, []} -> N =:= Port;
+        _ -> false
+    end;
+same_port(Current, Port) when is_integer(Current) ->
+    Current =:= Port;
+same_port(_Current, _Port) ->
+    false.
+
+live_network() ->
+    application:get_env(i2per, live_network) =:= {ok, true}.
 
 %% Tell the reachability manager a test went in flight, so the family's rung
 %% reads `testing` until the result lands. Announce-shaped: an absent manager
@@ -2600,7 +2716,14 @@ kick_floodfill_discovery(State) ->
             _ ->
                 Candidates0
         end,
-    lists:foldl(fun discover/2, State, Candidates).
+    State1 = lists:foldl(fun discover/2, State, Candidates),
+    %% Publish our RouterInfo to the closest floodfills with reply tokens.
+    %% Discovery dials the floodfills but never announced us; without this a
+    %% freshly booted/reseeded router could wait for the 5-min refresh timer
+    %% before any floodfill stored it with a reply token, so remote peers could
+    %% not discover us in the meantime. `floodfill_publish/1` is a no-op under
+    %% `live_network = false` and when the NetDb has no eligible floodfill yet.
+    floodfill_publish(State1).
 
 %% A candidate is only useful if the manager can dial it. `f:lookup/2` queues
 %% against an existing peer config, and `f:find_peer_config/2` knows only the

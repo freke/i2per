@@ -377,8 +377,8 @@ run_handshake(alice, #{
             %% that previously left no failure at all: the process exits, the
             %% manager sees a DOWN for a peer that never connected, and reports it
             %% as a disconnect. Announced here, where the cause is still known.
-            Owner ! {connect_failed, i2p_router_info:hash(RemoteRI), protocol_error},
-            exit({protocol_error, handshake})
+            Owner ! {connect_failed, i2p_router_info:hash(RemoteRI), {handshake, protocol_error}},
+            exit(normal)
     end;
 run_handshake(bob, #{sock := Sock, local := Local, owner := Owner, handshake_timeout := Timeout}) ->
     ok = inet:setopts(Sock, [{active, false}]),
@@ -573,8 +573,6 @@ handle_send_batch(Owner, Sock, Send, Recv, RemoteHash, IdleRef, KeepaliveRef, Co
                 arm_keepalive_timer(),
                 0
             )
-    after 0 ->
-        data_loop(Owner, Sock, Send, Recv, RemoteHash, IdleRef, KeepaliveRef, 0)
     end.
 
 send_payload(Sock, Send, Payload, RemoteHash) ->

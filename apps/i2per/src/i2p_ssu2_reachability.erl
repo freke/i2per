@@ -7,10 +7,9 @@ Two layers, answering two different questions:
 
 **The coarse verdict** (`f:status/0,1`: `firewalled | reachable | unknown`) is
 the hysteresis-smoothed operational decision that drives the published address
-form and the reachability caps. It is `firewalled` when the host is
-private/loopback (`m:i2p_identity:allow_private_host/0`) — such a router
-provably cannot be dialed inbound — and `unknown` otherwise until a test moves
-it. One firewalled demotion demotes it; `peertest_promote_after` consecutive
+form and the reachability caps. It starts `unknown` until a peer test moves it: `allow_private_host` now means
+only "bind to a private address", and a firewalled demotion takes one concluded
+`introducer_only`/`unreachable` test. `peertest_promote_after` consecutive
 `reachable` conclusions promote it. The asymmetry follows from which mistake
 costs more: wrongly believing we are firewalled means we publish introducers
 and peers relay through us — degraded but working; wrongly believing we are
@@ -137,6 +136,9 @@ handle_cast(_Other, State) ->
 
 handle_info({event, {peertest_result, AddrType, {Rung, Reason}}}, State) ->
     {noreply, fold_result(AddrType, Rung, Reason, State)};
+handle_info({event, {external_address, _AddrType, {Ip, Port}}}, State) ->
+    forward_external_address(Ip, Port),
+    {noreply, State};
 handle_info(_Other, State) ->
     {noreply, State}.
 
@@ -154,20 +156,16 @@ terminate(_Reason, _State) ->
 %% asserted inbound is impossible, so no test ran, and that is the honest
 %% answer for the shipped profile. A non-private boot runs tests, so its
 %% reason is undefined until the first conclusion names one.
+%% `allow_private_host` no longer short-circuits the reachability decision:
+%% it means "bind to a private address", not "inbound is impossible". Peer
+%% tests run and the measured verdict (not the operator's assertion) decides
+%% firewalled vs reachable, so a NATed router with a public published address
+%% is no longer pinned to `own_config` (#JNJ3AB6).
 boot_families() ->
-    Private = i2p_identity:allow_private_host(),
     maps:from_keys(?FAMILIES, #{
-        coarse =>
-            case Private of
-                true -> firewalled;
-                false -> undefined
-            end,
+        coarse => undefined,
         rung => unknown,
-        reason =>
-            case Private of
-                true -> own_config;
-                false -> undefined
-            end,
+        reason => undefined,
         consecutive => 0,
         in_flight => 0
     }).
@@ -306,6 +304,16 @@ drive_peer(none) ->
 drive_peer({swap, Introducers}) ->
     i2p_peer:advertise_introducers(Introducers),
     ok.
+
+%% A reachable peer test reported Charlie's view of our endpoint. The peer
+%% manager owns the published RouterInfo, so hand it the observation rather
+%% than rebuilding anything here. Best-effort by the same rule as every
+%% announce: a boot with no peer manager has no RouterInfo to move.
+forward_external_address(Ip, Port) ->
+    case whereis(i2p_peer) of
+        undefined -> ok;
+        _Peer -> i2p_peer:apply_external_address(Ip, Port)
+    end.
 
 %% ----------------------------------------------------------------------
 %% Publishing

@@ -131,7 +131,7 @@ an_outcome_is_announced_while_the_counter_home_is_absent_test() ->
 
 all_events() ->
     [{tunnel_built, D, 3} || D <- [inbound, outbound]] ++
-        [{tunnel_failed, D, W} || D <- [inbound, outbound], W <- [rejected, invalid]] ++
+        [{tunnel_failed, D, W} || D <- [inbound, outbound], W <- [rejected, invalid, timeout]] ++
         [{tunnel_expired, D} || D <- [inbound, outbound]].
 
 %% The bus and the counter home, both started bare and unlinked to a supervisor,

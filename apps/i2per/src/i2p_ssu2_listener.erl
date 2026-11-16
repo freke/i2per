@@ -240,6 +240,7 @@ open_socket(IPAddress, Port, LocalKeys, Owner, Coordinator) ->
     of
         {ok, Sock} ->
             {ok, BoundPort} = inet:port(Sock),
+            ok = warn_if_unroutable(IPAddress),
             erlang:monitor(process, Owner),
             catch register(i2p_ssu2_listener, self()),
             {ok, #{
@@ -261,6 +262,32 @@ open_socket(IPAddress, Port, LocalKeys, Owner, Coordinator) ->
             {stop, Reason}
     end.
 
+%% A loopback-bound socket can only source datagrams to loopback: the kernel
+%% refuses anything else with `einval` before it reaches the wire. A live node
+%% configured this way would retransmit every outbound handshake to its budget
+%% and then exit `{handshake_timeout, session_request}`, and each of those looks
+%% exactly like a peer that never answered. Say the real cause once, at boot,
+%% rather than leaving it to be inferred from the timeouts (see #G6VD536).
+%%
+%% Gated on `live_network` because that is the switch that makes outbound SSU2
+%% meaningful; the loopback listeners this project's own tests and coordinators
+%% bind are local by design, and warning about each of them would be noise.
+warn_if_unroutable(IPAddress) ->
+    case i2p_addr_policy:family(IPAddress) =:= loopback andalso live_network() of
+        true ->
+            i2p_log:emit(
+                ssu2_listener_unroutable,
+                "SSU2 listener bound to loopback ~0p: outbound SSU2 datagrams to "
+                "non-loopback peers will fail; set `host` to this router's routable address",
+                [IPAddress]
+            );
+        false ->
+            ok
+    end.
+
+live_network() ->
+    application:get_env(i2per, live_network) =:= {ok, true}.
+
 handle_call(port, _From, State = #{port := Port}) ->
     {reply, Port, State};
 handle_call(_Other, _From, State) ->
@@ -274,12 +301,7 @@ handle_cast({send, Datagram, Endpoint}, State = #{sock := Sock}) ->
     %% the only place a byte can be charged once and counted once. A resend
     %% therefore counts again, which is what bytes-on-the-wire means.
     ok = i2p_counters:add(ssu2_bytes_out, Size),
-    %% A send that cannot be made -- an unreachable or unusable endpoint
-    %% asserted by a peer -- is not a failure of this process. Crashing on it
-    %% would take the whole listener down, guaranteeing that the next datagram
-    %% (including one to a reachable peer) gets dropped. The byte count is
-    %% already charged beside it, so only the datagram is lost.
-    _ = gen_udp:send(Sock, Endpoint, Datagram),
+    ok = send_datagram(Sock, Endpoint, Datagram),
     {noreply, State};
 handle_cast({register_pending, Pid, Endpoint}, State) ->
     %% Keyed by this listener (self()) as well as the endpoint: the table is
@@ -301,12 +323,7 @@ handle_cast({charlie_reply, {Datagram, Endpoint}}, State = #{sock := Sock}) ->
     Size = byte_size(Datagram),
     i2p_log:debug({charlie_msg7_reply, Endpoint, Size}, []),
     ok = i2p_counters:add(ssu2_bytes_out, Size),
-    %% A send that cannot be made -- an unreachable or unusable endpoint
-    %% asserted by a peer -- is not a failure of this process. Crashing on it
-    %% would take the whole listener down, guaranteeing that the next datagram
-    %% (including one to a reachable peer) gets dropped. The byte count is
-    %% already charged beside it, so only the datagram is lost.
-    _ = gen_udp:send(Sock, Endpoint, Datagram),
+    ok = send_datagram(Sock, Endpoint, Datagram),
     {noreply, State};
 handle_cast({charlie_reply, _Malformed}, State) ->
     {noreply, State};
@@ -369,6 +386,42 @@ rearm(Sock, State = #{armed := 1}) ->
     State#{armed := ?ACTIVE_BUDGET};
 rearm(_Sock, State = #{armed := Left}) ->
     State#{armed := Left - 1}.
+
+%% One outbound datagram on the socket, with the outcome recorded instead of
+%% discarded.
+%%
+%% `gen_udp:send/4` reports an unusable socket or endpoint as `{error, Reason}`,
+%% and a malformed endpoint by raising `badarg`. Neither is a reason to take this
+%% process down: the listener owns the only socket, so its death would drop every
+%% other session's datagrams too. But silently treating both as success is what
+%% made a loopback-bound listener look like a peer that never answers, so both
+%% are counted and named (see #G6VD536).
+%%
+%% The catch stays because a peer-asserted endpoint is not this process's value
+%% to validate; every other failure path in the tree is allowed to crash.
+-spec send_datagram(port(), term(), binary()) -> ok.
+send_datagram(Sock, Endpoint, Datagram) ->
+    try gen_udp:send(Sock, Endpoint, Datagram) of
+        ok ->
+            ok;
+        {error, Reason} ->
+            record_send_failure(Endpoint, Reason)
+    catch
+        Class:Reason ->
+            record_send_failure(Endpoint, {Class, Reason})
+    end.
+
+%% The counter is the total; the warning is the only place the endpoint and the
+%% reason survive, and those are what separate "this peer's asserted endpoint is
+%% no good" from "this listener cannot source remote traffic at all".
+-spec record_send_failure(term(), atom() | {atom(), term()}) -> ok.
+record_send_failure(Endpoint, Reason) ->
+    ok = i2p_counters:add(ssu2_send_errors, 1),
+    i2p_log:emit(
+        ssu2_send_failed,
+        "SSU2 send failed: endpoint=~0p reason=~0p",
+        [Endpoint, Reason]
+    ).
 
 terminate(_Reason, #{sock := Sock}) ->
     catch gen_udp:close(Sock),

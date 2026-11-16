@@ -159,7 +159,10 @@ one would let a reason be invented that no path can produce.
     | duplicate_receive_id
     %% The `tunnel_build_rate` token bucket is drained, so acceptance is being
     %% paced rather than refused on the merits.
-    | build_budget_drained.
+    | build_budget_drained
+    %% This router is not reachable: peers cannot dial it, so it cannot serve as
+    %% a transit hop. Acceptance resumes once reachability is restored.
+    | not_reachable.
 
 -doc """
 What became of a responder's store on its way into the NetDb, with the reason
@@ -242,7 +245,8 @@ seal_and_forward(Msg, HopInfo, Records, State) ->
 forward_stb(Msg, HopInfo, Records1, State) ->
     Num = length(Records1),
     ForwardMsg = Msg#{
-        body := <<Num:8, (iolist_to_binary(Records1))/binary>>
+        body := <<Num:8, (iolist_to_binary(Records1))/binary>>,
+        msg_id => maps:get(send_msg_id, HopInfo, maps:get(msg_id, Msg))
     },
     NextHash = maps:get(next_hash, HopInfo),
     %% Same reasoning as `f:send_tunnel_data/2`: only the existence check is
@@ -254,6 +258,7 @@ forward_stb(Msg, HopInfo, Records1, State) ->
         false ->
             %% Cannot route onward; the build reply dies here and the
             %% creator will time out. Nothing to clean up.
+            i2p_log:debug(forward_stb_drop_no_route, #{next_hash => NextHash}),
             ok
     end,
     State.
@@ -267,7 +272,7 @@ forward_stb(Msg, HopInfo, Records1, State) ->
     i2p_tunnel_srv:tunnel_srv_state().
 deliver_otbrm(Msg, HopInfo, Records1, State) ->
     Num = length(Records1),
-    MsgID = maps:get(msg_id, Msg, i2p_i2np:fresh_msg_id()),
+    MsgID = maps:get(send_msg_id, HopInfo, maps:get(msg_id, Msg, i2p_i2np:fresh_msg_id())),
     Body = <<Num:8, (iolist_to_binary(Records1))/binary>>,
     OTBRM = #{
         type => 26,
@@ -323,11 +328,36 @@ decide_ret(#{recv_tunnel_id := RecvID}, #{transit := Transit} = State) ->
         true ->
             {30, duplicate_receive_id, State};
         false ->
-            case map_size(Transit) >= MaxTransit of
-                true -> {30, capacity, State};
-                false -> accept_and_pace(State)
+            case reachable() of
+                false ->
+                    {30, not_reachable, State};
+                true ->
+                    case map_size(Transit) >= MaxTransit of
+                        true -> {30, capacity, State};
+                        false -> accept_and_pace(State)
+                    end
             end
     end.
+
+%% reachable/0 — whether this router can be dialed by peers, i.e. whether it
+%% advertises the `R` (reachable) capability. A firewalled router cannot serve
+%% as a transit hop, so build requests are refused until reachability is
+%% restored. Mirrors `m:i2p_identity:local_caps/0`'s `R` rule without forcing
+%% a dependency on that module (and without its `ntcp2_published/0` default of
+%% `true` being lost).
+-spec reachable() -> boolean().
+reachable() ->
+    Ntcp2Published =
+        case application:get_env(i2per, ntcp2_published) of
+            {ok, false} -> false;
+            _ -> true
+        end,
+    MeasuredFirewalled =
+        case application:get_env(i2per, measured_reachability) of
+            {ok, firewalled} -> true;
+            _ -> false
+        end,
+    Ntcp2Published andalso not MeasuredFirewalled.
 
 %% accept_and_pace/1 — the record is acceptable on the merits, so the only thing
 %% left is whether the build-pacing budget allows another acceptance.
@@ -532,7 +562,7 @@ dispatch_local_message(StdMsg, State) ->
                     notify_lookup(Key, lease, store_lease(LsBin));
                 {store, router, Key, RiBin, _Ts} ->
                     notify_lookup(Key, router, store_router(RiBin));
-                {store, ls5, Key, LsBin, _Ts} ->
+                {store, ls5, Key, LsBin, _Token, _Ts} ->
                     _ = store_ls5(Key, LsBin),
                     ok;
                 {store, ls7, Key, LsBin, _Ts} ->
@@ -749,25 +779,48 @@ reassemble(Fragments, FragMap0) ->
 %% complete_fragment/2 — emit a message when this fragment completes it.
 complete_fragment(#{type := first, msg_id := MsgID, last := true, data := Data}, Map) ->
     {ok, Data, maps:remove(MsgID, Map)};
-complete_fragment(
-    #{type := follow_on, msg_id := MsgID, last := true, frag_num := LastFragNum}, Map
-) ->
+complete_fragment(#{msg_id := MsgID} = Fragment, Map) ->
     case maps:find(MsgID, Map) of
-        {ok, Pieces} when map_size(Pieces) > 0 ->
-            Total = LastFragNum + 1,
-            Indices = lists:seq(0, Total - 1),
-            case
-                map_size(Pieces) =:= Total andalso
-                    lists:all(fun(I) -> maps:is_key(I, Pieces) end, Indices)
-            of
-                true ->
-                    Msg =
-                        <<<<(maps:get(I, Pieces))/binary>> || I <- Indices>>,
-                    {ok, Msg, maps:remove(MsgID, Map)};
-                false ->
-                    none
+        {ok, Pieces} ->
+            %% The last fragment may have arrived earlier (or in this frame);
+            %% its index is stored in `Pieces` under `last`.
+            LastIdx =
+                case maps:get(last, Pieces, undefined) of
+                    N when is_integer(N) -> N;
+                    _ ->
+                        case Fragment of
+                            #{last := true, frag_num := FN} -> FN;
+                            _ -> undefined
+                        end
+                end,
+            case LastIdx of
+                undefined ->
+                    none;
+                _ ->
+                    %% Store a late-arriving last index before checking.
+                    Pieces1 =
+                        case Fragment of
+                            #{last := true, frag_num := FN2} ->
+                                Pieces#{last => FN2};
+                            _ ->
+                                Pieces
+                        end,
+                    Total = LastIdx + 1,
+                    Indices = lists:seq(0, Total - 1),
+                    PieceCount = maps:size(maps:without([last], Pieces1)),
+                    case
+                        PieceCount >= Total andalso
+                            lists:all(fun(I) -> maps:is_key(I, Pieces1) end, Indices)
+                    of
+                        true ->
+                            Msg =
+                                <<<<(maps:get(I, Pieces1))/binary>> || I <- Indices>>,
+                            {ok, Msg, maps:remove(MsgID, Map)};
+                        false ->
+                            none
+                    end
             end;
-        _ ->
+        error ->
             none
     end;
 complete_fragment(_, _) ->
@@ -887,10 +940,14 @@ dispatch_one_clove(_ConnPid, PeerHash, #{type := T, data := Data}, State) when
             replicate_clove_store(1, Key, LsBin, PeerHash, State),
             notify_lookup(Key, lease, Outcome),
             State;
-        {store, ls5, Key, LsBin, _Ts} ->
+        {store, ls5, Key, LsBin, ReplyToken, _Ts} ->
             _ = store_ls5(Key, LsBin),
-            replicate_clove_store(5, Key, LsBin, PeerHash, State),
-            State;
+            case i2p_floodfill:flood_requested(ReplyToken) of
+                true ->
+                    replicate_clove_store(5, Key, LsBin, PeerHash, State);
+                false ->
+                    State
+            end;
         {store, ls7, Key, LsBin, _Ts} ->
             _ = store_ls7(Key, LsBin),
             State;

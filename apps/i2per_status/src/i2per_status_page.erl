@@ -67,7 +67,9 @@ html(#{online := true} = Snap) ->
             "<tr><th>metric</th><th>value</th></tr>"
         >>,
         rows(Snap),
-        <<"</table></body></html>">>
+        <<"</table>">>,
+        diagnoses(Snap),
+        <<"</body></html>">>
     ];
 html(_Snap) ->
     [
@@ -77,6 +79,61 @@ html(_Snap) ->
         >>
     ].
 
+%% Why a stock profile shows zeros, stated in the operator's own words so the
+%% dashboard says which switch is off instead of leaving the zero to speak for
+%% itself (#YDE94Z4).
+diagnoses(Snap) ->
+    Config = maps:get(config, Snap, #{}),
+    Tunnels = maps:get(tunnels, Snap, #{}),
+    Ssu2Sessions =
+        case maps:get(ssu2, Snap, undefined) of
+            #{sessions := N} when is_integer(N) -> N;
+            _ -> 0
+        end,
+    Connected =
+        case maps:get(peers, Snap, undefined) of
+            #{connected := M} when is_integer(M) -> M;
+            _ -> 0
+        end,
+    Reasons = diagnosis_reasons(Config, Tunnels, Ssu2Sessions, Connected),
+    [[<<"<p class=\"reason\">">>, R, <<"</p>">>] || R <- Reasons].
+
+diagnosis_reasons(Config, Tunnels, Ssu2Sessions, Connected) ->
+    Out = maps:get(outbound, Tunnels, 0),
+    In = maps:get(inbound, Tunnels, 0),
+    Transit = maps:get(transit, Tunnels, 0),
+    Live = maps:get(live_network, Config, false),
+    Ssu2 = maps:get(ssu2, Config, undefined),
+    TunnelPool = maps:get(tunnel_pool, Config, undefined),
+    LiveReason =
+        case Live of
+            true -> [];
+            _ -> [<<"live: live_network=false, reseed disabled">>]
+        end,
+    Ssu2Reason =
+        case {Ssu2, Ssu2Sessions} of
+            {no_udp, _} -> [<<"ssu2: disabled by ssu2=no_udp">>];
+            {undefined, 0} -> [<<"ssu2: disabled by ssu2=no_udp">>];
+            _ -> []
+        end,
+    TunnelsReason =
+        case {Out + In + Transit, TunnelPool} of
+            {0, undefined} ->
+                [<<"tunnels: no demand configured (set tunnel_pool or open a SAM session)">>];
+            {0, #{}} ->
+                [<<"tunnels: no demand configured (set tunnel_pool or open a SAM session)">>];
+            {0, []} ->
+                [<<"tunnels: no demand configured (set tunnel_pool or open a SAM session)">>];
+            _ ->
+                []
+        end,
+    PeersReason =
+        case {Connected, Live} of
+            {0, false} -> [<<"peers: live_network=false, no reseed">>];
+            _ -> []
+        end,
+    LiveReason ++ Ssu2Reason ++ TunnelsReason ++ PeersReason.
+
 rows(Snap) ->
     Flat =
         [
@@ -84,6 +141,7 @@ rows(Snap) ->
             {"tunnels outbound", count(Snap, tunnels, outbound)},
             {"tunnels inbound", count(Snap, tunnels, inbound)},
             {"transit tunnels", count(Snap, tunnels, transit)},
+            {"tunnels created", tunnels_created(Snap)},
             {"peers dialed", count(Snap, peers, dialed)},
             {"peers detail", map_count(Snap, peers, detail)},
             {"tunnels detail", map_count(Snap, tunnels, detail)},
@@ -99,6 +157,8 @@ rows(Snap) ->
             {"config keys", map_count_top(Snap, config)},
             {"SAM session hashes", list_count_top(Snap, sam_sessions)},
             {"SAM sessions", sessions(Snap)},
+            {"NTCP2 (TCP)", ntcp2_transport(Snap)},
+            {"SSU2 (UDP)", ssu2_transport(Snap)},
             {"SSU2 dials UDP first", ssu2_preferred(Snap)},
             {"SSU2 sessions", ssu2_sessions(Snap)},
             {"SSU2 RTT (ms)", ssu2_rtt(Snap)},
@@ -233,6 +293,16 @@ count(Snap, Section, Key) ->
         error -> <<"n/a">>
     end.
 
+tunnels_created(Snap) ->
+    case maps:find(counters, Snap) of
+        {ok, C} when is_map(C) ->
+            integer_to_binary(
+                maps:get(tunnels_built_inbound, C, 0) + maps:get(tunnels_built_outbound, C, 0)
+            );
+        _ ->
+            <<"n/a">>
+    end.
+
 map_count(Snap, Section, Key) ->
     case maps:find(Section, Snap) of
         {ok, Sub} ->
@@ -297,3 +367,45 @@ ssu2_cwnd(Snap) ->
         {ok, #{cwnd := N}} when is_integer(N) -> integer_to_binary(N);
         _ -> <<"n/a">>
     end.
+
+ntcp2_transport(Snap) ->
+    transport_summary(Snap, ntcp2).
+
+ssu2_transport(Snap) ->
+    transport_summary(Snap, ssu2).
+
+transport_summary(Snap, Name) ->
+    case maps:find(transports, Snap) of
+        {ok, Ts} when is_map(Ts) ->
+            case maps:find(Name, Ts) of
+                {ok, T} when is_map(T) ->
+                    Serving =
+                        case maps:get(serving, T, false) of
+                            true -> <<"serving">>;
+                            false -> <<"not serving">>
+                        end,
+                    HostBin = host_bin(maps:get(host, T, undefined)),
+                    PortBin = port_bin(maps:get(port, T, undefined)),
+                    ActiveBin = int_bin(maps:get(active, T, 0)),
+                    LimitBin = port_bin(maps:get(limit, T, undefined)),
+                    <<Serving/binary, " ", HostBin/binary, ":", PortBin/binary, " (",
+                        ActiveBin/binary, "/", LimitBin/binary, ")">>;
+                _ ->
+                    <<"n/a">>
+            end;
+        _ ->
+            <<"n/a">>
+    end.
+
+host_bin(undefined) -> <<"n/a">>;
+host_bin(B) when is_binary(B) -> B;
+host_bin(L) when is_list(L) -> list_to_binary(L);
+host_bin(V) -> iolist_to_binary(io_lib:format("~p", [V])).
+
+port_bin(undefined) -> <<"n/a">>;
+port_bin(V) when is_integer(V) -> integer_to_binary(V);
+port_bin(V) when is_binary(V) -> V;
+port_bin(V) -> iolist_to_binary(io_lib:format("~p", [V])).
+
+int_bin(V) when is_integer(V) -> integer_to_binary(V);
+int_bin(V) -> iolist_to_binary(io_lib:format("~p", [V])).

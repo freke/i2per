@@ -221,9 +221,244 @@ stop_without_refs_test() ->
     S = maps:remove(refresh_ref, maps:remove(discovery_kick_ref, base_state())),
     ?assertEqual({stop, normal, S}, i2p_peer:handle_cast(stop, S)).
 
+%% UPnP discovered the gateway's public address. The manager rebuilds its
+%% local keys over it and republishes, which is what makes a NATed router
+%% reachable without an operator-set `published_host` (#JNJ3AB6). `live_network`
+%% is off so the publish step stays in the state rather than reaching a NetDb.
+apply_upnp_external_ip_rebuilds_the_published_address_test() ->
+    HadLive = application:get_env(i2per, live_network),
+    HadTransports = application:get_env(i2per, transports),
+    try
+        application:set_env(i2per, live_network, false),
+        application:set_env(i2per, transports, [ntcp2]),
+        State = base_state(),
+        {noreply, State1} = i2p_peer:handle_cast(
+            {apply_upnp_external_ip, <<"203.0.113.7">>}, State
+        ),
+        #{ri := RI} = maps:get(local, State1),
+        ?assertMatch({ok, #{host := <<"203.0.113.7">>}}, i2p_router_info:ntcp2_connector(RI)),
+        %% The NetDb key is the identity hash, so it cannot move.
+        ?assertEqual(maps:get(our_hash, State), maps:get(our_hash, State1))
+    after
+        restore_env(i2per, live_network, HadLive),
+        restore_env(i2per, transports, HadTransports)
+    end.
+
+%% A manager that never finished booting has no local keys to rebuild; the
+%% cast is dropped rather than crashing the booting router.
+apply_upnp_external_ip_without_local_keys_test() ->
+    State = maps:remove(local, base_state()),
+    ?assertEqual(
+        {noreply, State},
+        i2p_peer:handle_cast({apply_upnp_external_ip, <<"203.0.113.7">>}, State)
+    ).
+
+%% An operator who pinned `published_host` wins over discovery: the address is
+%% still reported by `i2p_upnp_srv:status/0`, but no rebuild is queued.
+apply_upnp_external_ip_honours_a_pinned_host_test() ->
+    Had = application:get_env(i2per, published_host),
+    try
+        application:set_env(i2per, published_host, <<"198.51.100.9">>),
+        ?assertEqual(
+            no_cast,
+            capture_cast(fun() -> i2p_peer:apply_upnp_external_ip(<<"203.0.113.7">>) end)
+        )
+    after
+        restore_env(i2per, published_host, Had)
+    end.
+
+%% With nothing pinned the discovered address is queued, and a string is
+%% normalised to the binary the rest of the stack passes around.
+apply_upnp_external_ip_casts_the_discovered_host_test() ->
+    Had = application:get_env(i2per, published_host),
+    try
+        application:unset_env(i2per, published_host),
+        ?assertEqual(
+            {cast, {apply_upnp_external_ip, <<"203.0.113.7">>}},
+            capture_cast(fun() -> i2p_peer:apply_upnp_external_ip("203.0.113.7") end)
+        )
+    after
+        restore_env(i2per, published_host, Had)
+    end.
+
+%% A peer test reported Charlie's view of our endpoint. Unlike UPnP, the
+%% observation carries the port too, because a NAT may rewrite it; publishing
+%% only the IP advertises an endpoint no peer can dial (#7ZVJ155). `live_network`
+%% is off so the publish step stays in the state.
+apply_external_address_rebuilds_the_published_address_test() ->
+    with_peer_env(
+        [{live_network, false}, {transports, [ntcp2, ssu2]}, {ssu2, enable_udp}],
+        fun() ->
+            State = base_state(),
+            {noreply, State1} = i2p_peer:handle_cast(
+                {apply_external_address, <<203, 0, 113, 7>>, 40000}, State
+            ),
+            #{ssu2_addr := SSU2} = maps:get(local, State1),
+            ?assertEqual(<<"203.0.113.7">>, host_of(SSU2)),
+            ?assertEqual(<<"40000">>, port_of(SSU2)),
+            %% The NetDb key is the identity hash, so it cannot move.
+            ?assertEqual(maps:get(our_hash, State), maps:get(our_hash, State1))
+        end
+    ).
+
+%% A private or loopback endpoint is evidence of a mapping, not of
+%% reachability on the open network. While `live_network` is true it must not
+%% reach the published RouterInfo.
+apply_external_address_refuses_a_private_address_on_the_live_network_test() ->
+    with_peer_env(
+        [{live_network, true}, {transports, [ntcp2, ssu2]}, {ssu2, enable_udp}],
+        fun() ->
+            State = base_state(),
+            ?assertEqual(
+                {noreply, State},
+                i2p_peer:handle_cast(
+                    {apply_external_address, <<10, 0, 0, 5>>, 40000}, State
+                )
+            )
+        end
+    ).
+
+%% A low port is not where an SSU2 listener sits, so it is a malformed
+%% observation rather than an address worth publishing.
+apply_external_address_refuses_a_privileged_port_test() ->
+    with_peer_env(
+        [{live_network, false}, {transports, [ntcp2, ssu2]}, {ssu2, enable_udp}],
+        fun() ->
+            State = base_state(),
+            ?assertEqual(
+                {noreply, State},
+                i2p_peer:handle_cast({apply_external_address, <<203, 0, 113, 7>>, 80}, State)
+            )
+        end
+    ).
+
+%% Repeated tests report the same mapping. Rebuilding over an endpoint already
+%% published would churn the signature and the NetDb entry for no change.
+apply_external_address_skips_an_unchanged_endpoint_test() ->
+    with_peer_env(
+        [{live_network, false}, {transports, [ntcp2, ssu2]}, {ssu2, enable_udp}],
+        fun() ->
+            State = with_published_endpoint(<<"203.0.113.7">>, 40000),
+            ?assertEqual(
+                {noreply, State},
+                i2p_peer:handle_cast(
+                    {apply_external_address, <<203, 0, 113, 7>>, 40000}, State
+                )
+            )
+        end
+    ).
+
+%% A manager that never finished booting has no local keys to rebuild; the
+%% observation is dropped rather than crashing the booting router.
+apply_external_address_without_local_keys_test() ->
+    State = maps:remove(local, base_state()),
+    ?assertEqual(
+        {noreply, State},
+        i2p_peer:handle_cast({apply_external_address, <<203, 0, 113, 7>>, 40000}, State)
+    ).
+
+%% An operator's pinned host wins over discovery, exactly as it does for UPnP.
+apply_external_address_honours_a_pinned_host_test() ->
+    Had = application:get_env(i2per, published_host),
+    try
+        application:set_env(i2per, published_host, <<"198.51.100.9">>),
+        ?assertEqual(
+            no_cast,
+            capture_cast(fun() ->
+                i2p_peer:apply_external_address(<<203, 0, 113, 7>>, 40000)
+            end)
+        )
+    after
+        restore_env(i2per, published_host, Had)
+    end.
+
+%% With nothing pinned the observation is queued for the manager.
+apply_external_address_casts_the_observed_endpoint_test() ->
+    Had = application:get_env(i2per, published_host),
+    try
+        application:unset_env(i2per, published_host),
+        ?assertEqual(
+            {cast, {apply_external_address, <<203, 0, 113, 7>>, 40000}},
+            capture_cast(fun() ->
+                i2p_peer:apply_external_address(<<203, 0, 113, 7>>, 40000)
+            end)
+        )
+    after
+        restore_env(i2per, published_host, Had)
+    end.
+
+%% UPnP learns the gateway's external IP and maps the same port through, so it
+%% must not undo a port a peer test discovered. Otherwise the next IP refresh
+%% flips the published SSU2 address back to a port peers cannot dial.
+apply_upnp_external_ip_preserves_a_discovered_port_test() ->
+    with_peer_env(
+        [{live_network, false}, {transports, [ntcp2, ssu2]}, {ssu2, enable_udp}],
+        fun() ->
+            State = with_published_endpoint(<<"203.0.113.7">>, 40000),
+            {noreply, State1} = i2p_peer:handle_cast(
+                {apply_upnp_external_ip, <<"203.0.113.8">>}, State
+            ),
+            #{ssu2_addr := SSU2} = maps:get(local, State1),
+            ?assertEqual(<<"203.0.113.8">>, host_of(SSU2)),
+            ?assertEqual(<<"40000">>, port_of(SSU2))
+        end
+    ).
+
 %% ----------------------------------------------------------------------------
 %% Helpers
 %% ----------------------------------------------------------------------------
+
+%% Run `Fun` with `Settings` applied, restoring every key afterwards. The
+%% external-address gates read four pieces of app env (`live_network`, the
+%% transport set, the SSU2 switch, `published_host`), and a test that left one
+%% behind would decide the next case.
+with_peer_env(Settings, Fun) ->
+    Saved = [application:get_env(i2per, Key) || {Key, _Value} <- Settings],
+    try
+        [application:set_env(i2per, Key, Value) || {Key, Value} <- Settings],
+        Fun()
+    after
+        lists:foreach(
+            fun({{Key, _Value}, Old}) -> restore_env(i2per, Key, Old) end,
+            lists:zip(Settings, Saved)
+        )
+    end.
+
+%% A base state whose local keys already publish an SSU2 address, which is the
+%% shape a router has after a first discovery.
+with_published_endpoint(Host, Port) ->
+    State = base_state(),
+    Local = maps:get(local, State),
+    SSU2 = i2p_router_info:ssu2_address(
+        Host, Port, maps:get(static_pub, Local), maps:get(intro_key, Local)
+    ),
+    State#{local := Local#{ssu2_addr => SSU2}}.
+
+host_of(Addr) ->
+    maps:get(<<"host">>, maps:get(options, Addr)).
+
+port_of(Addr) ->
+    maps:get(<<"port">>, maps:get(options, Addr)).
+
+%% Borrow the `i2p_peer` name so the cast (or its absence) is observable
+%% without starting a manager. A manager already registered -- the app under
+%% test may be running -- is left alone.
+capture_cast(Fun) ->
+    case whereis(i2p_peer) of
+        undefined ->
+            true = register(i2p_peer, self()),
+            try
+                ok = Fun(),
+                receive
+                    {'$gen_cast', Msg} -> {cast, Msg}
+                after 0 -> no_cast
+                end
+            after
+                unregister(i2p_peer)
+            end;
+        Pid ->
+            {already_running, Pid}
+    end.
 
 base_state() ->
     Local = local(),
@@ -277,6 +512,9 @@ local() ->
         sign_seed => crypto:strong_rand_bytes(32),
         sign_pub => crypto:strong_rand_bytes(32),
         intro_key => crypto:strong_rand_bytes(32),
+        %% The bind port is part of the local keys the UPnP rebuild carries
+        %% forward; `local/0` shapes a booted router, so it must be present.
+        port => 4668,
         ri => RI
     }.
 

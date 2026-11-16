@@ -2207,7 +2207,23 @@ ID is its bitwise inverse `~(nonce << 32) | nonce`; message 6 (Alice→Charlie)
 swaps the two. Because the IDs are a pure function of the nonce, Charlie needs
 no session state to address Alice, and Alice's listener can classify an
 inbound type-7 message by decrypting under her own intro key and looking up the
-nonce-derived connection ID.
+nonce-derived connection ID. The Charlie-side session caches Alice's intro key
+from her forwarded RouterInfo (sent ahead of message 2) under the test nonce,
+so the out-of-session responder can encrypt message 7 under that key; the
+responder consumes the entry on reply.
+
+**Address block (type 13).** Message 7 carries an Address block naming Alice's
+actual IP and port as observed by Charlie when message 6 arrived. This is the
+outside view Alice cannot obtain from her own socket and is the basis of
+external-address discovery when neither UPnP nor a pinned `published_host` is
+available. Alice only adopts the observation when the test concludes
+`reachable` — a mapping that exists solely because she sent first is not
+evidence that a new peer can dial her — and the peer manager refuses a
+non-public address while `live_network` is set. An SSU2 RouterInfo is rebuilt
+over both the reported host and the reported port, since a NAT may rewrite the
+port as well as the address; UPnP address updates keep that discovered port.
+The event is `{external_address, AddressType, {IpBytes, Port}}` on the event
+bus, emitted after the `peertest_result` for the same test.
 
 ##### Result state machine
 
@@ -2252,19 +2268,18 @@ Timing. Once message 4 is accepted, Alice arms a settle timer of
 out-of-session messages 5/7 that are still in flight have time to land (the
 SSU2 "wait several seconds after message 4" rule) — the timer arms on the
 acceptance, not on message 6 having been sent, so a Charlie RouterInfo that
-never arrives cannot leave the test pending forever. Two shortcuts keep a
-concluded test fast while the longer settle window merely extends *failure
-detection*:
-
-* message 5 alone resolves the result to `reachable` immediately (rows
-  `n y n` / `y y n` / `n y y` / `y y y`), so the judge timer is cancelled and
-  the result emitted the moment Charlie's out-of-session message 5 arrives;
-* a deterministic message-4 reject concludes the test as
-  `{unknown, no_charlie_report}` immediately.
+never arrives cannot leave the test pending forever. When the result is already
+known, the timer is re-armed for the short `peertest_observe_ms` window
+(default 2 s) rather than cancelled: message 5 resolves the rung to `reachable`
+but message 7 may still be in flight, and it is the only source of the outside
+endpoint an external-address discovery needs. The judge then emits both events
+in order: the `peertest_result`, followed by an `external_address` when a
+usable Address block was observed and the rung was `reachable`. A deterministic
+message-4 reject still concludes immediately as `{unknown, no_charlie_report}`.
 
 Otherwise the settle timer fires after `peertest_settle_ms` and the result is
 judged from whichever of messages 5/7 have arrived. The values are read from
-the `i2per` application environment when the settle timer is armed.
+the `i2per` application environment when the timer is armed.
 
 #### Relay
 

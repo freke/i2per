@@ -198,11 +198,14 @@ clearing `remote_ri` in isolation once made every Charlie reply sign over
 %% How long after the in-session message 4 Alice waits before judging the
 %% reachability result, so an absent but still-in-flight out-of-session
 %% message 5 (or the 6->7 probe) has time to land (SSU2 spec: wait several
-%% seconds after message 4). A longer window is a failure-detection bound
-%% only: when Charlie's out-of-session message 5 arrives, the result is `ok`
-%% and is judged immediately without waiting for the timer. Overridable per
-%% app via `i2per` env `peertest_settle_ms`.
+%% seconds after message 4). Overridable per app via `i2per` env
+%% `peertest_settle_ms`.
 -define(PEERTEST_SETTLE_MS, 10000).
+%% How long a test stays open once the result is already known, so Charlie's
+%% message 7 can still deliver the Address block carrying our external
+%% endpoint. Overridable per app via `i2per` env `peertest_observe_ms`.
+-define(PEERTEST_OBSERVE_MS, 2000).
+-define(PEERTEST_MSG4_TIMEOUT_MS, 15000).
 %% Out-of-session HolePunch (type 11): Charlie pre-opening a path to Alice
 %% during an introducer relay. Inbound it is routed by the relay-nonce
 %% connection ID and decoded with our own introduction key.
@@ -747,6 +750,21 @@ handle_info(peertest_judge, State = #{pending_test := Pending}) when Pending =/=
     {noreply, judge_peertest(State)};
 handle_info(peertest_judge, State) ->
     {noreply, State};
+handle_info({peertest_msg4_timeout, Nonce}, State = #{pending_test := Pending}) when
+    Pending =/= undefined
+->
+    case Pending of
+        #{nonce := Nonce, seen4 := false, addr_type := AddrType} ->
+            i2p_log:debug({peertest, msg4_timeout, Nonce}, role(State)),
+            Outcome = i2p_peertest:result(reject, false, false),
+            i2p_events:notify({peertest_result, AddrType, Outcome}),
+            _ = unregister_peertest_conn_ids(Nonce),
+            {noreply, clear_peertest(State)};
+        _ ->
+            {noreply, State}
+    end;
+handle_info({peertest_msg4_timeout, _Nonce}, State) ->
+    {noreply, State};
 handle_info(keepalive, State = #{phase := established}) ->
     State1 = send_keepalive(State),
     {noreply, arm_keepalive_timer(State1)};
@@ -825,6 +843,16 @@ terminate(_Reason, State) ->
         #{nonce := Nonce} ->
             _ = ets:delete(i2p_ssu2_sessions, i2p_relay:dst_conn_id(Nonce));
         _ ->
+            ok
+    end,
+    %% The one-shot intro-key hand-off is consumed on reply. If this Charlie
+    %% session dies before Alice's message 6 arrives, drop the entry here so a
+    %% firewalled peer cannot leave one row per test behind.
+    case maps:get(peertest_intro_nonce, State, undefined) of
+        undefined ->
+            ok;
+        IntroNonce ->
+            _ = ets:delete(i2p_ssu2_peertest_intros, IntroNonce),
             ok
     end,
     ok.
@@ -975,7 +1003,7 @@ out_of_session_peertest(Packet, State = #{pending_test := Pending}) when Pending
                     maybe_seen5(Nonce, State);
                 {peertest, 7, _Code, _Flags, _Hash, _Ver, Nonce, _Ts, _Port, _Ip, _Sig} ->
                     i2p_log:debug({oos, 7}, role(State)),
-                    maybe_seen7(Nonce, State);
+                    maybe_seen7(Nonce, Blocks, State);
                 _Other ->
                     State
             end;
@@ -988,20 +1016,32 @@ out_of_session_peertest(_Packet, State) ->
 
 %% Mark the out-of-session message 5 as received for the matching test. When
 %% the nonce does not match an outstanding test the datagram is ignored.
-%% Message 5 is Charlie proving he can reach us directly (message 7 is our
-%% echo of his message 6): its arrival alone resolves the test to `ok`, so the
-%% settle timer is short-circuited and the result emitted immediately.
+%% Message 5 is Charlie proving he can reach us directly, so its arrival alone
+%% already resolves the test to `reachable`; the judge is still held for a short
+%% observation window rather than run immediately, because message 4 (Charlie's
+%% report, commonly arriving after message 5) has not necessarily been accepted
+%% yet, and message 6/7 may follow it. Message 7 carries Charlie's view of our
+%% endpoint, which is the only evidence external-address discovery has.
 maybe_seen5(Nonce, #{pending_test := #{nonce := Nonce} = PT} = State) ->
     State1 = State#{pending_test => PT#{seen5 => true}},
-    cancel_judge_timer(maps:get(judge_ref, PT)),
-    judge_peertest(State1);
+    arm_judge_timer(State1, peertest_observe_ms());
 maybe_seen5(_Nonce, State) ->
     State.
 
-%% Mark the out-of-session message 7 as received for the matching test.
-maybe_seen7(Nonce, #{pending_test := #{nonce := Nonce} = PT} = State) ->
-    State#{pending_test => PT#{seen7 => true}};
-maybe_seen7(_Nonce, State) ->
+%% Mark the out-of-session message 7 as received for the matching test and keep
+%% its Address block: it reports our endpoint as Charlie sees it, which is the
+%% externally mapped address or port we cannot learn from our own socket. A
+%% retransmitted message 7 carries the same value, so overwriting is harmless.
+maybe_seen7(Nonce, Blocks, #{pending_test := #{nonce := Nonce} = PT} = State) ->
+    AddrType = maps:get(addr_type, PT, ipv4),
+    PT1 = PT#{seen7 => true},
+    PT2 =
+        case i2p_peertest:observed_address(Blocks, AddrType) of
+            {ok, Ip, Port} -> PT1#{observed => {Ip, Port}};
+            none -> PT1
+        end,
+    State#{pending_test => PT2};
+maybe_seen7(_Nonce, _Blocks, State) ->
     State.
 
 %% Alice: SessionCreated arrived.
@@ -1541,8 +1581,13 @@ handle_peertest(Blocks, State) ->
             %% message 5 to her; then reply message 3 signed with our own key,
             %% echoing Alice's nonce/timestamp/port/IP.
             i2p_log:debug({pt_dispatch, charlie, 2, charlie_reply}, role(State)),
-            State1 = send_charlie_msg5(Nonce, Ts, Port, Ip, State),
-            charlie_reply(AliceHash, Nonce, Ts, Port, Ip, State1);
+            %% Alice's RouterInfo is forwarded ahead of message 2, so her SSU2
+            %% intro key is available here. Hand it to the out-of-session
+            %% responder keyed by the test nonce: message 7 goes back to Alice
+            %% and must be encrypted under *her* intro key, not ours.
+            State1 = cache_peertest_intro(Nonce, State),
+            State2 = send_charlie_msg5(Nonce, Ts, Port, Ip, State1),
+            charlie_reply(AliceHash, Nonce, Ts, Port, Ip, State2);
         {alice, {peertest, 4, Code, _Flags, _Hash, _Ver, Nonce, _Ts, _Port, Ip, _Sig}} ->
             %% We are the test target (Alice) and the introducer relayed a
             %% message 4 back in-session: either a reject or Charlie's response.
@@ -1598,8 +1643,9 @@ is_coordinator_owned(State) ->
 %% a spurious result.
 conclude_peertest_reject(Nonce, State) ->
     case maps:get(pending_test, State, undefined) of
-        #{nonce := Nonce, addr_type := AddrType, judge_ref := JudgeRef} ->
+        #{nonce := Nonce, addr_type := AddrType, judge_ref := JudgeRef} = PT ->
             cancel_judge_timer(JudgeRef),
+            cancel_msg4_timer(maps:get(msg4_ref, PT, undefined)),
             Outcome = i2p_peertest:result(reject, false, false),
             i2p_events:notify({peertest_result, AddrType, Outcome}),
             State1 = clear_peertest(State),
@@ -1615,13 +1661,20 @@ conclude_peertest_reject(Nonce, State) ->
 maybe_seen4_accept(Nonce, Ip, State) ->
     case maps:get(pending_test, State, undefined) of
         #{nonce := Nonce} = PT ->
+            cancel_msg4_timer(maps:get(msg4_ref, PT, undefined)),
             State1 = State#{pending_test => PT#{seen4 => true, addr_type => addr_type(Ip)}},
             %% The settle window arms on message 4's acceptance — the SSU2
             %% "wait several seconds after message 4" rule — not on message 6
             %% having been sent, so a Charlie RouterInfo that never arrives
             %% cannot leave the test pending forever with a second initiation
-            %% silently ignored behind it.
-            State2 = arm_judge_timer(State1),
+            %% silently ignored behind it. When message 5 already landed, the
+            %% result is known and only the observation window remains.
+            Delay =
+                case maps:get(seen5, PT, false) of
+                    true -> peertest_observe_ms();
+                    false -> peertest_settle_ms()
+                end,
+            State2 = arm_judge_timer(State1, Delay),
             maybe_probe_charlie(State2);
         _ ->
             State
@@ -1666,7 +1719,7 @@ send_out_of_session(Target, Nonce, Block, State) ->
 %% Arm the settle timer; when it fires the result is judged from whichever of
 %% messages 4/5/7 have arrived (the SSU2 "wait several seconds after message
 %% 4" rule).
-arm_judge_timer(State = #{pending_test := #{judge_ref := OldRef} = PT}) ->
+arm_judge_timer(State = #{pending_test := #{judge_ref := OldRef} = PT}, DelayMs) ->
     case OldRef of
         undefined ->
             ok;
@@ -1674,7 +1727,7 @@ arm_judge_timer(State = #{pending_test := #{judge_ref := OldRef} = PT}) ->
             _ = erlang:cancel_timer(OldRef),
             ok
     end,
-    NewRef = erlang:send_after(peertest_settle_ms(), self(), peertest_judge),
+    NewRef = erlang:send_after(DelayMs, self(), peertest_judge),
     State#{pending_test => PT#{judge_ref => NewRef}}.
 
 cancel_judge_timer(undefined) ->
@@ -1683,29 +1736,47 @@ cancel_judge_timer(Ref) ->
     _ = erlang:cancel_timer(Ref),
     ok.
 
+cancel_msg4_timer(undefined) ->
+    ok;
+cancel_msg4_timer(Ref) ->
+    _ = erlang:cancel_timer(Ref),
+    ok.
+
 %% Judge the completed test: resolve the 4/5/7 matrix, emit the result, and
 %% release the test's state and nonce-derived connection IDs.
-judge_peertest(
-    State = #{
-        pending_test := #{
-            addr_type := AddrType, seen5 := S5, seen7 := S7, nonce := Nonce
-        }
-    }
-) ->
+judge_peertest(State = #{pending_test := PT}) when is_map(PT) ->
+    #{addr_type := AddrType, seen5 := S5, seen7 := S7, nonce := Nonce} = PT,
+    cancel_msg4_timer(maps:get(msg4_ref, PT, undefined)),
     %% The judge only fires after an accepted message 4 (the settle timer is
     %% armed on `seen4`, and message 5's arrival short-circuits it), so the
     %% outcome is `accept` here; a reject concludes in
     %% `f:conclude_peertest_reject/2` instead.
     Result = i2p_peertest:result(accept, S5, S7),
     i2p_events:notify({peertest_result, AddrType, Result}),
+    announce_external_address(AddrType, Result, PT),
     _ = unregister_peertest_conn_ids(Nonce),
     clear_peertest(State).
 
+%% Report Charlie's observed endpoint when the test proved it dialable from the
+%% open network. A `reachable` conclusion means message 5 arrived unsolicited,
+%% so the NAT mapping Charlie saw is one a new peer can actually use. Any other
+%% conclusion leaves the observation unpublished: a mapping that exists only
+%% because we sent first is not evidence that inbound works.
+announce_external_address(AddrType, {reachable, _}, #{observed := {Ip, Port}}) ->
+    i2p_events:notify({external_address, AddrType, {Ip, Port}});
+announce_external_address(_AddrType, _Result, _PT) ->
+    ok.
+
+clear_peertest(State = #{pending_test := PT}) when is_map(PT) ->
+    cancel_judge_timer(maps:get(judge_ref, PT, undefined)),
+    cancel_msg4_timer(maps:get(msg4_ref, PT, undefined)),
+    State#{pending_test => undefined};
 clear_peertest(State) ->
     State#{pending_test => undefined}.
 
 unregister_peertest_conn_ids(Nonce) ->
     _ = ets:delete(i2p_ssu2_sessions, i2p_peertest:dst_conn_id(Nonce)),
+    _ = ets:delete(i2p_ssu2_peertest_intros, Nonce),
     ok.
 
 reply_peertest_reject(Nonce, Ts, Port, Ip, State) ->
@@ -1765,6 +1836,10 @@ do_initiate_peertest(BobHash, Port, Ip, State) ->
     %% Register the nonce-derived connection IDs so the listener routes the
     %% out-of-session messages 5 and 7 (Charlie -> Alice) to this session.
     _ = ets:insert(i2p_ssu2_sessions, {i2p_peertest:dst_conn_id(Nonce), self()}),
+    %% Arm a timer so a Bob that never answers message 1 cannot leave the
+    %% test pending forever: when it fires without a message 4 the test is
+    %% concluded as `{unknown, no_charlie_report}` and the state released.
+    Msg4Ref = erlang:send_after(peertest_msg4_timeout_ms(), self(), {peertest_msg4_timeout, Nonce}),
     State1#{
         pending_test =>
             #{
@@ -1775,7 +1850,9 @@ do_initiate_peertest(BobHash, Port, Ip, State) ->
                 seen4 => false,
                 seen5 => false,
                 seen7 => false,
-                judge_ref => undefined
+                observed => undefined,
+                judge_ref => undefined,
+                msg4_ref => Msg4Ref
             }
     }.
 
@@ -2063,6 +2140,19 @@ cache_pt_target(RIData, State = #{pt_target := undefined}) ->
             State
     end;
 cache_pt_target(_RIData, State) ->
+    State.
+
+%% Remember the tested peer's introduction key for a Charlie-side message 7.
+%% The router info is cached before message 2 is handled (block order), so
+%% `pt_target` is Alice's own SSU2 address and its intro key is the one Alice
+%% uses to open a reply. The responder is a different process from this
+%% session, so the nonce is the hand-off: message 6 echoes it and the reply
+%% looks it up. One-shot by construction — the responder removes the entry
+%% once it has answered.
+cache_peertest_intro(Nonce, State = #{pt_target := #{intro_key := Intro}}) ->
+    _ = ets:insert(i2p_ssu2_peertest_intros, {Nonce, Intro}),
+    State#{peertest_intro_nonce => Nonce};
+cache_peertest_intro(_Nonce, State) ->
     State.
 
 %% A cached out-of-session peer address may unlock a pending action: Alice's
@@ -2537,6 +2627,24 @@ peertest_settle_ms() ->
     case application:get_env(i2per, peertest_settle_ms) of
         {ok, Ms} when is_integer(Ms), Ms > 0 -> Ms;
         _ -> ?PEERTEST_SETTLE_MS
+    end.
+
+%% How long a test stays open after the result is already known (message 5
+%% landed, or message 4 was accepted after it) so the 4→6→7 exchange can still
+%% complete. The extra time buys one observation: message 7's Address block,
+%% Charlie's view of our external endpoint. It is short because reachability is
+%% already decided; it only bounds the wait for an optional side-channel.
+%% Overridable per app via `i2per` env `peertest_observe_ms`.
+peertest_observe_ms() ->
+    case application:get_env(i2per, peertest_observe_ms) of
+        {ok, Ms} when is_integer(Ms), Ms > 0 -> Ms;
+        _ -> ?PEERTEST_OBSERVE_MS
+    end.
+
+peertest_msg4_timeout_ms() ->
+    case application:get_env(i2per, peertest_msg4_timeout_ms) of
+        {ok, Ms} when is_integer(Ms), Ms > 0 -> Ms;
+        _ -> ?PEERTEST_MSG4_TIMEOUT_MS
     end.
 
 fresh_ephemeral() ->

@@ -73,6 +73,9 @@ reseed(State) ->
         {ok, Ris} ->
             lists:foreach(fun i2p_peer:learn_ri/1, Ris),
             ok = i2p_peer:discover(),
+            %% Announce ourselves to the closest floodfills with reply tokens
+            %% now that the NetDb holds the reseed bundle (#62EV35H).
+            ok = i2p_peer:publish_floodfills(),
             {stop, normal, State};
         {error, Reason} ->
             %% Log-only. A reseed is out-of-band bootstrapping: there is no pending
