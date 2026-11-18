@@ -74,7 +74,7 @@ reseed_worker_fills_netdb(_Config) ->
         static_priv => StaticPriv,
         static_pub => StaticPub,
         iv => IV,
-        seed => Seed,
+        sign_seed => Seed,
         identity => Identity,
         ri => i2p_router_info:build(Identity, erlang:system_time(millisecond), [Addr], Opts, Seed)
     },

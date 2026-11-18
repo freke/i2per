@@ -17,6 +17,12 @@ CI refuses a tag that disagrees.
 
 ### Fixed
 
+- An SSU2 peer test now reports Charlie's observed external endpoint whenever
+  message 7 arrives, not only when the test concludes `reachable`, so a router
+  behind NAT can learn the public address it must assert before its first
+  successful inbound test (#BT0MPG9). The typed peer-test outcome and the
+  discovered (or undiscovered) external address are logged at `info`.
+
 - An SSU2 listener bound to a loopback address retried every outbound handshake
   into a kernel `einval` and parked as `{handshake_timeout, session_request}`,
   indistinguishable from a peer that never answered. The send path now counts and

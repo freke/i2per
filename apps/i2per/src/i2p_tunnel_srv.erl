@@ -114,6 +114,9 @@ at most one build per direction per tick until the target is met. Outbound
 builds name an active inbound tunnel as their reply path, so the pool
 bootstraps inbound first exactly like manual builds. Without the env the
 manager only builds on explicit `f:build_outbound/0` / `f:build_inbound/0`.
+A pool whose builds keep timing out is paused for a bounded number of ticks
+instead of re-spending the full build timeout each round; a completed build
+lifts the pause.
 
 ## Exploratory pool
 
@@ -124,7 +127,8 @@ The same `tunnel_pool` env map optionally declares `exploratory => N`
 (the size, default 2 when present) and `exploratory_hops => H` (1..7,
 default 2); without the `exploratory` key the pool stays off. When
 configured, the tick keeps `N` active-or-pending tunnels per exploratory
-direction at `H` hops. Reply paths stay inside the exploratory pool. Lookups
+direction at `H` hops. Reply paths stay inside the exploratory pool, and the
+pool pauses as a whole after consecutive timeouts. Lookups
 pick `f:pick_lookup_inbound/0` / `f:pick_lookup_outbound/0`, which prefer
 the exploratory pools and fall back to the client pools while they
 bootstrap.
@@ -237,7 +241,8 @@ tunnel-build acceptance (`none` = unlimited).
     demand_mons => #{pid() => reference()},
     next_tunnel_id := non_neg_integer(),
     transit_bucket := i2p_token_bucket:bucket() | none | disabled,
-    build_bucket := i2p_token_bucket:bucket() | none | disabled
+    build_bucket := i2p_token_bucket:bucket() | none | disabled,
+    build_backoff => #{i2p_tunnel_build:pool() => i2p_tunnel_build:build_backoff()}
 }.
 
 -doc """
@@ -657,7 +662,8 @@ init([Local]) ->
         demand_mons => #{},
         next_tunnel_id => i2p_tunnel_build:generate_tunnel_id_base(),
         transit_bucket => init_bucket(transit_bandwidth_kbps, 1024),
-        build_bucket => init_bucket(tunnel_build_rate, 1)
+        build_bucket => init_bucket(tunnel_build_rate, 1),
+        build_backoff => #{}
     }}.
 
 handle_call(status, _From, State) ->
@@ -729,27 +735,31 @@ handle_cast(_Msg, State) ->
     {noreply, State}.
 
 handle_info({build_timeout, MsgID}, #{pending := Pending, pending_in := PendingIn} = State) ->
-    WasOutbound = maps:is_key(MsgID, Pending),
-    WasInbound = maps:is_key(MsgID, PendingIn),
-    State1 = State#{
-        pending := maps:remove(MsgID, Pending),
-        pending_in := maps:remove(MsgID, PendingIn)
-    },
-    case WasOutbound orelse WasInbound of
-        true ->
-            Direction =
-                case WasOutbound of
-                    true -> outbound;
-                    false -> inbound
-                end,
+    case find_timed_out(MsgID, Pending, PendingIn) of
+        error ->
+            {noreply, State};
+        {ok, Direction, Pool, FirstHop} ->
+            State1 = State#{
+                pending := maps:remove(MsgID, Pending),
+                pending_in := maps:remove(MsgID, PendingIn)
+            },
             %% A build that never got a reply is a failure the operator can see,
             %% not a silent drop: charge and announce it through the outcome
             %% module so the counter and the bus event cannot drift apart.
             i2p_tunnel_outcome:failed(Direction, timeout),
-            i2p_log:debug(build_timeout, #{msg_id => MsgID, direction => Direction}),
-            {noreply, State1};
-        false ->
-            {noreply, State}
+            BackoffState = i2p_tunnel_build:note_timeout(Pool, FirstHop, State1),
+            Streak = maps:get(Pool, maps:get(build_backoff, BackoffState, #{})),
+            %% The gateway hop is the one place a timeout can be localised:
+            %% the sealed build was handed to it and no reply came back.
+            i2p_log:debug(build_timeout, #{
+                msg_id => MsgID,
+                direction => Direction,
+                pool => Pool,
+                first_hop => FirstHop,
+                failures => maps:get(failures, Streak),
+                paused_ticks => maps:get(paused_ticks, Streak)
+            }),
+            {noreply, BackoffState}
     end;
 handle_info(sweep, State) ->
     erlang:send_after(?SWEEP_INTERVAL_MS, self(), sweep),
@@ -768,6 +778,29 @@ handle_info(_Msg, State) ->
     {noreply, State}.
 
 %%%%%%% %%% Internal %%%%%%%
+
+%% find_timed_out/3 — recover the direction, pool and gateway hop of a build
+%% whose timer fired before the pending map entry is dropped. Both maps are
+%% checked: the same reply can arrive as an OTBRM or a returned STB, so either
+%% direction can be the one that timed out.
+-spec find_timed_out(
+    i2p_i2np:message_id(),
+    #{i2p_i2np:message_id() := i2p_tunnel_srv:pending_build()},
+    #{i2p_i2np:message_id() := i2p_tunnel_srv:pending_inbound()}
+) ->
+    {ok, i2p_events:direction(), i2p_tunnel_build:pool(), i2p_crypto:hash()} | error.
+find_timed_out(MsgID, Pending, PendingIn) ->
+    case maps:find(MsgID, Pending) of
+        {ok, #{router_hashes := [FirstHop | _]} = Build} ->
+            {ok, outbound, maps:get(pool, Build, client), FirstHop};
+        error ->
+            case maps:find(MsgID, PendingIn) of
+                {ok, #{router_hashes := [FirstHop | _]} = BuildIn} ->
+                    {ok, inbound, maps:get(pool, BuildIn, client), FirstHop};
+                error ->
+                    error
+            end
+    end.
 
 %% fallback_pick/2 — pick from the preferred tunnel map, or the fallback map
 %% when the preferred one is empty (lookup pool preference).

@@ -179,11 +179,13 @@ lookup service not being running, where there is no key and nothing was asked fo
     | {sam_session_closed, binary()}
     | {peertest_result, i2p_peertest:address_type(), i2p_peertest:result()}
     %% Charlie's view of our external SSU2 endpoint, from a peer test that
-    %% concluded `reachable`. The address bytes are network order (4 or 16);
-    %% the port is the NAT-assigned one a new peer would dial. Emitted only
-    %% when the observation is trustworthy evidence — an endpoint Charlie
-    %% could not reach unsolicited is not a mapping worth advertising — and
-    %% consumed by the peer manager as an external-address discovery source.
+    %% completed far enough to receive message 7. The address bytes are network
+    %% order (4 or 16); the port is the NAT-assigned one a new peer would dial.
+    %% Emitted whenever message 7 arrived, so a router behind NAT can learn the
+    %% public endpoint it must assert next; the peer manager applies the
+    %% live-network publicness gate and the operator's `published_host` pin
+    %% before adopting it. Consumed by the peer manager as an external-address
+    %% discovery source.
     | {external_address, i2p_peertest:address_type(), {binary(), 1024..65535}}
     | {reachability, ssu2, firewalled | reachable | unknown}
     | {ssu2_block_unhandled, atom()}

@@ -325,6 +325,7 @@ apply_external_address(IpBin, Port) when
 ->
     case published_host_pinned() of
         true ->
+            logger:info("SSU2 external address not applied: published_host is pinned"),
             ok;
         false ->
             gen_server:cast(?MODULE, {apply_external_address, IpBin, Port}),
@@ -1001,6 +1002,7 @@ maybe_initiate_peertest(ssu2, ConnPid, PeerHash, State) ->
             announce_test_started(Ip),
             State;
         error ->
+            logger:info("SSU2 peer test not initiated: no published SSU2 address"),
             State
     end;
 maybe_initiate_peertest(_Transport, _ConnPid, _PeerHash, State) ->
@@ -1054,6 +1056,7 @@ apply_observed_address(_IpBin, _Port, State) ->
 publish_observed_address(Ip, Port, State) ->
     case live_network() andalso not i2p_addr_policy:public(Ip) of
         true ->
+            logger:info("SSU2 external address refused: private address on live network"),
             State;
         false ->
             publish_external_address(iolist_to_binary(inet:ntoa(Ip)), Port, State)
@@ -1074,6 +1077,7 @@ publish_external_address(Host, Port, State) when is_binary(Host), Host =/= <<>> 
                 true ->
                     State;
                 false ->
+                    logger:info("SSU2 external address published: ~s:~p", [Host, Port]),
                     NewLocal = i2p_identity:rebuild_with_published_address(Local, Host, Port),
                     floodfill_publish(State#{local := NewLocal})
             end
@@ -1144,6 +1148,7 @@ periodic_peertest(State) ->
         {undefined, _} ->
             State1;
         {_, error} ->
+            logger:info("SSU2 peer test not initiated: no published SSU2 address"),
             State1;
         {{ConnPid, PeerHash}, {ok, {Port, Ip}}} ->
             i2p_ssu2_conn:initiate_peertest(ConnPid, PeerHash, Port, Ip),

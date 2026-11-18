@@ -203,7 +203,9 @@ report(Opts) ->
             <<"tunnels_built_outbound">> => TunnelsBuiltOutbound,
             <<"tunnels_failed_inbound">> => TunnelsFailedInbound,
             <<"tunnels_failed_outbound">> => TunnelsFailedOutbound,
-            <<"tunnels_failed_inbound_timeout">> => maps:get(tunnels_failed_inbound_timeout, Counters, 0),
+            <<"tunnels_failed_inbound_timeout">> => maps:get(
+                tunnels_failed_inbound_timeout, Counters, 0
+            ),
             <<"tunnels_active">> => TunnelsActive,
             <<"tunnels_active_local">> => TunnelsActive,
             <<"local_tunnels_active">> => TunnelsActive,

@@ -50,12 +50,22 @@ existing callers are unaffected.
     do_build_inbound/3,
     handle_otbrm/2,
     handle_returned_stb/2,
-    generate_tunnel_id_base/0
+    generate_tunnel_id_base/0,
+    note_timeout/3,
+    clear_backoff/2,
+    backoff_active/2,
+    tick_backoff/1
 ]).
 
--export_type([pool/0]).
+-export_type([pool/0, build_backoff/0]).
 
 -define(BUILD_TIMEOUT_MS, 30000).
+%% Consecutive timeouts in one pool before its tick arms pause. Below this
+%% a single timeout is a peer being slow, not evidence of a broken path.
+-define(BACKOFF_AFTER, 3).
+%% Upper bound on the pause, in pool ticks (30s each), so a router that
+%% becomes reachable again is retried within a few minutes.
+-define(BACKOFF_MAX_PAUSED_TICKS, 5).
 -define(NUM_HOPS, 3).
 -define(MAX_TUNNEL_ID, 16#FFFFFFFF).
 %% Client LeaseSet publication: leases die with their tunnel; republish
@@ -68,6 +78,19 @@ existing callers are unaffected.
 
 -doc "Which tunnel pool a build belongs to: the client pool or the exploratory lookup pool.".
 -type pool() :: client | exploratory.
+
+-doc """
+A pool's timeout streak: how many builds timed out in a row, how many pool
+ticks the tick arms must still skip, and the gateway hop of the latest timeout.
+
+The hop is kept with the streak so a timeout names where the reply was expected
+from. A pool with no entry has had no recent timeout and needs no backoff.
+""".
+-type build_backoff() :: #{
+    failures := pos_integer(),
+    paused_ticks := non_neg_integer(),
+    last_hop := i2p_crypto:hash()
+}.
 
 %%%%%%% %%% Public API %%%%%%%
 
@@ -315,6 +338,68 @@ generate_tunnel_id_base() ->
     <<Base:32/big>> = crypto:strong_rand_bytes(4),
     Base band ?MAX_TUNNEL_ID.
 
+-doc """
+Charge a timed-out build to its pool and remember the gateway hop.
+
+Input: `Pool` — the pool the build belonged to; `FirstHop` — the router the
+sealed build was handed to and whose reply never arrived; `State` — the manager
+state. Output: the state with that pool's streak incremented. The pause grows
+by one tick per timeout past `?BACKOFF_AFTER`, capped at
+`?BACKOFF_MAX_PAUSED_TICKS`; earlier timeouts leave it at zero so one slow peer
+does not stall the pool.
+""".
+-spec note_timeout(pool(), i2p_crypto:hash(), i2p_tunnel_srv:tunnel_srv_state()) ->
+    i2p_tunnel_srv:tunnel_srv_state().
+note_timeout(Pool, FirstHop, State) ->
+    Backoffs = maps:get(build_backoff, State, #{}),
+    Previous = maps:get(Pool, Backoffs, #{failures => 0}),
+    Failures = maps:get(failures, Previous) + 1,
+    PausedTicks =
+        case Failures >= ?BACKOFF_AFTER of
+            true -> min(?BACKOFF_MAX_PAUSED_TICKS, Failures - ?BACKOFF_AFTER + 1);
+            false -> 0
+        end,
+    Entry = #{failures => Failures, paused_ticks => PausedTicks, last_hop => FirstHop},
+    State#{build_backoff := maps:put(Pool, Entry, Backoffs)}.
+
+-doc """
+Forget a pool's timeout streak after a successful build.
+
+Input: `Pool` and `State`. Output: the state with that pool's entry removed.
+A build that completed proves the path works, so every paused tick and every
+failure in the streak is stale from that moment.
+""".
+-spec clear_backoff(pool(), i2p_tunnel_srv:tunnel_srv_state()) ->
+    i2p_tunnel_srv:tunnel_srv_state().
+clear_backoff(Pool, State) ->
+    State#{build_backoff := maps:remove(Pool, maps:get(build_backoff, State, #{}))}.
+
+-doc """
+Whether a pool's tick arms must skip this round.
+
+Input: `Pool` and `State`. Output: `true` while the pool has paused ticks left.
+Both arms of a pool share the answer: an outbound build with no reply path
+falls back to an inbound build in the same pool, so pausing only one arm would
+leave the fallback free to build anyway.
+""".
+-spec backoff_active(pool(), i2p_tunnel_srv:tunnel_srv_state()) -> boolean().
+backoff_active(Pool, State) ->
+    Entry = maps:get(Pool, maps:get(build_backoff, State, #{}), #{paused_ticks => 0}),
+    maps:get(paused_ticks, Entry) > 0.
+
+-doc """
+Decay every pool's pause by one tick.
+
+Input: `State`. Output: the state with each paused tick count floored at zero.
+Called once per pool tick, before the arms run, so a pause of N skips N rounds.
+""".
+-spec tick_backoff(i2p_tunnel_srv:tunnel_srv_state()) -> i2p_tunnel_srv:tunnel_srv_state().
+tick_backoff(State) ->
+    Decay = fun(_Pool, #{paused_ticks := Paused} = Entry) ->
+        Entry#{paused_ticks := max(0, Paused - 1)}
+    end,
+    State#{build_backoff := maps:map(Decay, maps:get(build_backoff, State, #{}))}.
+
 %%%%%%% %%% Internal %%%%%%%
 
 %% select_hops/2 — distance-ordered hop candidates with unreliable peers
@@ -443,7 +528,12 @@ extract_hop_descs(Hashes) ->
     ).
 
 -spec build_plaintext_records(
-    [0..16#FFFFFFFF], [i2p_crypto:hash()], i2p_crypto:hash(), 0..16#FFFFFFFF, pos_integer(), binary()
+    [0..16#FFFFFFFF],
+    [i2p_crypto:hash()],
+    i2p_crypto:hash(),
+    0..16#FFFFFFFF,
+    pos_integer(),
+    binary()
 ) ->
     [binary()].
 build_plaintext_records(TunnelIds, HopHashes, ReplyHash, ReplyTunID, Len, MsgID) ->
@@ -495,7 +585,9 @@ finish_build(Build, Records, State) ->
                     i2p_tunnel_outcome:built(
                         outbound, length(maps:get(router_hashes, Build))
                     ),
-                    State#{PoolMapKey := maps:put(FirstTunID, Entry, PoolMap)};
+                    (clear_backoff(Pool, State))#{
+                        PoolMapKey := maps:put(FirstTunID, Entry, PoolMap)
+                    };
                 false ->
                     %% At least one hop rejected or dropped silently; the
                     %% tunnel is unusable — drop the whole build.
@@ -573,7 +665,9 @@ finish_inbound(Build, Records, State) ->
                 built_at => erlang:system_time(second)
             },
             i2p_tunnel_outcome:built(inbound, NumReal),
-            State#{PoolMapKey := maps:put(OurRecvID, Entry, PoolMap)}
+            (clear_backoff(Pool, State))#{
+                PoolMapKey := maps:put(OurRecvID, Entry, PoolMap)
+            }
     end.
 
 %% pool_map/3 — which state map a finished build activates in, tagged by

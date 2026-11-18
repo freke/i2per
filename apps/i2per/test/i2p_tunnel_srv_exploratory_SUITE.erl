@@ -14,6 +14,7 @@
 -export([
     tick_builds_lookup_pool/1,
     tick_no_duplicate/1,
+    tick_backoff_pauses_lookup_pool/1,
     outbound_completes_into_exploratory_map/1,
     inbound_completes_into_exploratory_in_map/1,
     pick_lookup_prefers_exploratory_then_falls_back/1,
@@ -32,6 +33,7 @@ all() ->
     [
         tick_builds_lookup_pool,
         tick_no_duplicate,
+        tick_backoff_pauses_lookup_pool,
         outbound_completes_into_exploratory_map,
         inbound_completes_into_exploratory_in_map,
         pick_lookup_prefers_exploratory_then_falls_back,
@@ -92,6 +94,31 @@ tick_no_duplicate(_Config) ->
         i2p_tunnel_srv ! pool_tick,
         #{pending_in := PendingIn} = i2p_tunnel_srv:status(),
         {ExploratoryPend, _} = split_pool(PendingIn),
+        ?assertEqual(1, maps:size(ExploratoryPend))
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
+%% A pool paused by consecutive timeouts is skipped by the tick until its
+%% paused ticks have decayed. Client targets are zero here so the only build
+%% the tick can queue is the exploratory one.
+tick_backoff_pauses_lookup_pool(_Config) ->
+    ok = application:set_env(
+        ?APP,
+        tunnel_pool,
+        #{outbound => 0, inbound => 0, exploratory => 1, exploratory_hops => 1}
+    ),
+    {Pid, _Local} = start_tunnel_srv(),
+    try
+        seed_netdb(3),
+        ok = inject_backoff(exploratory, 4, 2, <<9:32/unit:8>>),
+        i2p_tunnel_srv ! pool_tick,
+        #{pending_in := PausedPending} = i2p_tunnel_srv:status(),
+        ?assertEqual(0, map_size(PausedPending)),
+        %% Two ticks decay 2 -> 1 -> 0; the second one is allowed to build.
+        i2p_tunnel_srv ! pool_tick,
+        #{pending_in := ResumedPending} = i2p_tunnel_srv:status(),
+        {ExploratoryPend, _} = split_pool(ResumedPending),
         ?assertEqual(1, maps:size(ExploratoryPend))
     after
         stop_tunnel_srv(Pid)
@@ -158,6 +185,7 @@ outbound_completes_into_exploratory_map(_Config) ->
 
         %% A pending exploratory build completes under its message ID
         MsgID = crypto:strong_rand_bytes(4),
+        ok = inject_backoff(exploratory, 5, 3, <<1:32/unit:8>>),
         ok = inject_pending_build(MsgID, #{
             tunnel_ids => TunnelIds,
             router_hashes => lists:sublist(HopHashes, 2),
@@ -178,7 +206,10 @@ outbound_completes_into_exploratory_map(_Config) ->
         ?assertEqual(1, maps:size(Exploratory)),
         [{_TunID, Entry}] = maps:to_list(Exploratory),
         ?assertEqual(lists:sublist(HopHashes, 2), maps:get(router_hashes, Entry)),
-        ?assertEqual(TunnelIds, maps:get(tunnel_ids, Entry))
+        ?assertEqual(TunnelIds, maps:get(tunnel_ids, Entry)),
+        %% The same success clears the backoff that had paused this pool.
+        #{build_backoff := Backoffs} = sys:get_state(i2p_tunnel_srv),
+        ?assertNot(maps:is_key(exploratory, Backoffs))
     after
         stop_tunnel_srv(Pid)
     end.
@@ -484,6 +515,22 @@ inject_exploratory_inbound(RecvID, Entry) ->
 
 remove_exploratory(Key) ->
     sys:replace_state(i2p_tunnel_srv, fun(State) -> State#{Key := #{}} end),
+    ok.
+
+inject_backoff(Pool, Failures, PausedTicks, LastHop) ->
+    sys:replace_state(i2p_tunnel_srv, fun(State) ->
+        State#{
+            build_backoff => maps:put(
+                Pool,
+                #{
+                    failures => Failures,
+                    paused_ticks => PausedTicks,
+                    last_hop => LastHop
+                },
+                maps:get(build_backoff, State, #{})
+            )
+        }
+    end),
     ok.
 
 seed_netdb(N) ->

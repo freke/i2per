@@ -393,6 +393,7 @@ boot(Opts) ->
     ok = application:set_env(i2per, data_dir, Dir),
     ok = application:set_env(i2per, allow_private_host, true),
     ok = application:set_env(i2per, live_network, maps:get(live, Opts, false)),
+    ok = application:set_env(i2per, transit_max_tunnels, 100000),
     {ok, _} = application:ensure_all_started(i2per),
     ok = check_phase_floor(Opts),
     Local = i2p_identity:build_local(
@@ -1005,6 +1006,8 @@ push_transit_frame(_Fabric) ->
             Body =
                 <<RecvID:32/big, (crypto:strong_rand_bytes(16))/binary,
                     (crypto:strong_rand_bytes(1008))/binary>>,
+            Before = maps:get(transit_bytes_in, i2p_counters:snapshot(), 0),
+            Target = Before + byte_size(Body),
             i2p_tunnel_srv !
                 {i2np, self(), crypto:strong_rand_bytes(32), #{
                     type => 18,
@@ -1012,7 +1015,21 @@ push_transit_frame(_Fabric) ->
                     expiration => erlang:system_time(second) + 60,
                     body => Body
                 }},
+            await_counter(transit_bytes_in, Target, ?BUILD_WAIT_MS),
             ok
+    end.
+
+-spec await_counter(atom(), non_neg_integer(), non_neg_integer()) -> ok.
+await_counter(Key, Target, Budget) ->
+    Current = maps:get(Key, i2p_counters:snapshot(), 0),
+    case Current >= Target of
+        true ->
+            ok;
+        false when Budget =< 0 ->
+            ok;
+        false ->
+            timer:sleep(?POOL_POLL_MS),
+            await_counter(Key, Target, Budget - ?POOL_POLL_MS)
     end.
 
 %% %%%%% %%% %%% The readings %%%%% %%%

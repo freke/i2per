@@ -756,6 +756,7 @@ handle_info({peertest_msg4_timeout, Nonce}, State = #{pending_test := Pending}) 
     case Pending of
         #{nonce := Nonce, seen4 := false, addr_type := AddrType} ->
             i2p_log:debug({peertest, msg4_timeout, Nonce}, role(State)),
+            logger:info("SSU2 peer test ~p: no_charlie_report", [AddrType]),
             Outcome = i2p_peertest:result(reject, false, false),
             i2p_events:notify({peertest_result, AddrType, Outcome}),
             _ = unregister_peertest_conn_ids(Nonce),
@@ -1752,19 +1753,33 @@ judge_peertest(State = #{pending_test := PT}) when is_map(PT) ->
     %% outcome is `accept` here; a reject concludes in
     %% `f:conclude_peertest_reject/2` instead.
     Result = i2p_peertest:result(accept, S5, S7),
+    logger:info("SSU2 peer test ~p: ~p (observed ~p)", [
+        AddrType, Result, maps:get(observed, PT, undefined)
+    ]),
     i2p_events:notify({peertest_result, AddrType, Result}),
     announce_external_address(AddrType, Result, PT),
     _ = unregister_peertest_conn_ids(Nonce),
     clear_peertest(State).
 
-%% Report Charlie's observed endpoint when the test proved it dialable from the
-%% open network. A `reachable` conclusion means message 5 arrived unsolicited,
-%% so the NAT mapping Charlie saw is one a new peer can actually use. Any other
-%% conclusion leaves the observation unpublished: a mapping that exists only
-%% because we sent first is not evidence that inbound works.
-announce_external_address(AddrType, {reachable, _}, #{observed := {Ip, Port}}) ->
+%% Report Charlie's observed endpoint whenever a peer test completed far
+%% enough to receive message 7. Message 7 carries Charlie's view of where our
+%% message 6 arrived from, which is the externally mapped address and port; it
+%% is the only source for that mapping, and without it a router behind NAT
+%% cannot learn the public endpoint it must assert next. The observation is
+%% forwarded to the peer manager, which applies the live-network publicness
+%% gate and the operator's `published_host` pin, so an untrusted or private
+%% mapping never reaches the published RouterInfo.
+%%
+%% A `reachable` conclusion means message 5 also arrived unsolicited, so the
+%% mapping is one a new peer can dial without our having spoken first; an
+%% `introducer_only` conclusion still carries the mapping, because message 6
+%% was delivered and Charlie answered it, and the address is what the next test
+%% must assert before it can become reachable at all (#BT0MPG9).
+announce_external_address(AddrType, _Result, #{observed := {Ip, Port}}) ->
+    logger:info("SSU2 external address discovered: ~p ~p:~p", [AddrType, Ip, Port]),
     i2p_events:notify({external_address, AddrType, {Ip, Port}});
-announce_external_address(_AddrType, _Result, _PT) ->
+announce_external_address(AddrType, Result, _PT) ->
+    logger:info("SSU2 external address not discovered: ~p ~p", [AddrType, Result]),
     ok.
 
 clear_peertest(State = #{pending_test := PT}) when is_map(PT) ->

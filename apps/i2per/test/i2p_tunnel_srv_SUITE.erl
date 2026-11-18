@@ -34,6 +34,7 @@
     fresh_status/1,
     build_timeout_clears_pending/1,
     inbound_build_timeout_clears_pending/1,
+    build_timeout_records_gateway_and_backoff/1,
     otbrm_roundtrip/1,
     pool_disabled_without_env/1,
     pool_queues_builds_to_target/1,
@@ -91,6 +92,7 @@ all() ->
         fresh_status,
         build_timeout_clears_pending,
         inbound_build_timeout_clears_pending,
+        build_timeout_records_gateway_and_backoff,
         otbrm_roundtrip,
         pool_disabled_without_env,
         pool_queues_builds_to_target,
@@ -1378,6 +1380,56 @@ inbound_build_timeout_clears_pending(_Config) ->
         After = i2p_counters:snapshot(),
         ?assertEqual(
             maps:get(tunnels_failed_inbound_timeout, Before, 0) + 1,
+            maps:get(tunnels_failed_inbound_timeout, After, 0)
+        )
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
+%% Three consecutive inbound timeouts in one pool name the gateway hop and
+%% pause that pool for a growing, bounded number of ticks. The counter still
+%% charges each failure; this is about localising the break and stopping the
+%% tick from re-spending the full build timeout on a path that never replies.
+build_timeout_records_gateway_and_backoff(_Config) ->
+    Router = make_router(),
+    ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    {Pid, _Local} = start_tunnel_srv(Router),
+    try
+        FirstHop = <<7:32/unit:8>>,
+        Build = #{
+            tunnel_ids => [100, 101],
+            router_hashes => [FirstHop, <<8:32/unit:8>>],
+            hop_keys =>
+                [
+                    #{
+                        reply_key => crypto:strong_rand_bytes(32),
+                        layer_key => crypto:strong_rand_bytes(32),
+                        iv_key => crypto:strong_rand_bytes(32),
+                        noise_h => crypto:strong_rand_bytes(32)
+                    }
+                 || _ <- lists:seq(1, 2)
+                ],
+            timer_ref => make_ref(),
+            pool => exploratory
+        },
+        Before = i2p_counters:snapshot(),
+        lists:foreach(
+            fun(N) ->
+                MsgID = crypto:strong_rand_bytes(4),
+                ok = inject_pending_inbound_build(MsgID, Build),
+                i2p_tunnel_srv ! {build_timeout, MsgID},
+                #{build_backoff := Backoffs} = sys:get_state(i2p_tunnel_srv),
+                Entry = maps:get(exploratory, Backoffs),
+                ?assertEqual(N, maps:get(failures, Entry)),
+                ?assertEqual(FirstHop, maps:get(last_hop, Entry)),
+                ExpectedPaused = max(0, N - 2),
+                ?assertEqual(ExpectedPaused, maps:get(paused_ticks, Entry))
+            end,
+            lists:seq(1, 3)
+        ),
+        After = i2p_counters:snapshot(),
+        ?assertEqual(
+            maps:get(tunnels_failed_inbound_timeout, Before, 0) + 3,
             maps:get(tunnels_failed_inbound_timeout, After, 0)
         )
     after
