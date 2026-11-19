@@ -60,9 +60,13 @@ handle_info(_Info, State) ->
 maybe_reseed(State) ->
     #{opts := Opts} = State,
     MinRouters = maps:get(min_routers, Opts, ?DEFAULT_MIN_ROUTERS),
-    case i2p_netdb_srv:count() < MinRouters of
-        true -> reseed(State);
-        false -> {stop, normal, State}
+    Count = i2p_netdb_srv:count(),
+    case Count < MinRouters of
+        true ->
+            reseed(State);
+        false ->
+            logger:info("reseed skipped: netdb already has ~p routers (min ~p)", [Count, MinRouters]),
+            {stop, normal, State}
     end.
 
 reseed(State) ->
@@ -71,6 +75,7 @@ reseed(State) ->
     TrustStore = maps:merge(i2p_reseed:load_trust_store(), maps:get(trust_extra, Opts, #{})),
     case i2p_reseed:run(Hosts, TrustStore) of
         {ok, Ris} ->
+            logger:info("reseed succeeded: ~p RouterInfos", [length(Ris)]),
             lists:foreach(fun i2p_peer:learn_ri/1, Ris),
             ok = i2p_peer:discover(),
             %% Announce ourselves to the closest floodfills with reply tokens

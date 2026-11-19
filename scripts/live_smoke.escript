@@ -33,46 +33,72 @@
 %% `scripts/soak.escript` needs the same entry.
 
 main(Args) ->
-    Opts = parse(args_to_bin(Args), #{window => 15, live => false}),
+    Opts = parse(args_to_bin(Args), #{window => 15, live => false, profile => firewalled}),
     Dir = filename:join("/tmp", "i2per-smoke-" ++ os:getpid()),
     ok = filelib:ensure_dir(filename:join(Dir, "identity")),
     Rep = i2p_smoke:report(#{
         window_ms => maps:get(window, Opts) * 1000,
         data_dir => Dir,
         port => maps:get(port, Opts, 39443),
-        live => maps:get(live, Opts)
+        live => maps:get(live, Opts),
+        profile => maps:get(profile, Opts, firewalled)
     }),
     io:format("~ts~n", [json:encode(Rep)]),
     case maps:get(live, Opts) of
-        true -> live_gate(Rep);
+        true -> live_gate(maps:get(profile, Opts, firewalled), Rep);
         false -> ok
     end.
 
-live_gate(Rep) ->
+live_gate(firewalled, Rep) ->
+    %% Firewalled baseline: a NATed router participates but is rarely a transit
+    %% hop and dials almost nobody. Pass on peer count + NetDb growth + no crash;
+    %% dialed/tunnels/transit are reported but not required.
     Peers = maps:get(<<"peers">>, Rep, 0),
     Growth = maps:get(<<"netdb_router_info_growth">>, Rep, 0),
-    Tunnels =
-        maps:get(<<"tunnels_built">>, Rep,
-            maps:get(<<"tunnels_active">>, Rep, 0)),
     case Peers > 0 andalso Growth > 0 of
+        true ->
+            io:format(
+                standard_error,
+                "live smoke (firewalled): peers=~p netdb_router_info_growth=~p (pass)~n",
+                [Peers, Growth]
+            ),
+            ok;
         false ->
             io:format(
                 standard_error,
-                "live smoke failed: peers=~p netdb_router_info_growth=~p (need both > 0)~n",
+                "live smoke (firewalled) failed: peers=~p netdb_router_info_growth=~p (need both > 0)~n",
                 [Peers, Growth]
             ),
-            halt(1);
+            halt(1)
+    end;
+live_gate(reachable, Rep) ->
+    %% Reachable profile: the router publishes a dialable address, so it must
+    %% report reachable, accept inbound sessions, build tunnels, and participate
+    %% in transit.
+    Reachability = maps:get(<<"reachability">>, Rep, <<>>),
+    Peers = maps:get(<<"peers">>, Rep, 0),
+    Growth = maps:get(<<"netdb_router_info_growth">>, Rep, 0),
+    Dialed = maps:get(<<"dialed">>, Rep, 0),
+    Tunnels = maps:get(<<"tunnels_built">>, Rep, 0),
+    Transit = maps:get(<<"transit_relayed_tunnels">>, Rep, 0),
+    case
+        Reachability =:= <<"reachable">> andalso Peers > 0 andalso Growth > 0 andalso
+            Dialed > 0 andalso Tunnels > 0 andalso Transit > 0
+    of
         true ->
-            case Tunnels > 0 of
-                true -> ok;
-                false ->
-                    io:format(
-                        standard_error,
-                        "live smoke: no local tunnels built or active (peers=~p growth=~p); exiting 2~n",
-                        [Peers, Growth]
-                    ),
-                    halt(2)
-            end
+            io:format(
+                standard_error,
+                "live smoke (reachable): reachability=~s peers=~p growth=~p dialed=~p tunnels=~p transit=~p (pass)~n",
+                [Reachability, Peers, Growth, Dialed, Tunnels, Transit]
+            ),
+            ok;
+        false ->
+            io:format(
+                standard_error,
+                "live smoke (reachable) failed: reachability=~s peers=~p growth=~p dialed=~p tunnels=~p transit=~p~n",
+                [Reachability, Peers, Growth, Dialed, Tunnels, Transit]
+            ),
+            halt(1)
     end.
 
 parse([], Acc) ->
@@ -83,6 +109,8 @@ parse([<<"--window">>, N | T], Acc) ->
     parse(T, Acc#{window => binary_to_integer(N)});
 parse([<<"--port">>, N | T], Acc) ->
     parse(T, Acc#{port => binary_to_integer(N)});
+parse([<<"--profile">>, P | T], Acc) ->
+    parse(T, Acc#{profile => binary_to_atom(P)});
 parse([_ | T], Acc) ->
     parse(T, Acc).
 

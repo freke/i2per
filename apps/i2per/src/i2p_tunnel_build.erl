@@ -290,6 +290,10 @@ handle_otbrm(Msg, State) ->
                         {ok, #{records := Records}} ->
                             finish_inbound(BuildIn, Records, State0);
                         error ->
+                            logger:info(
+                                "tunnel build invalid: inbound OTBRM reply decode failed (msg_id=~p)",
+                                [MsgID]
+                            ),
                             i2p_tunnel_outcome:failed(inbound, invalid),
                             State0
                     end;
@@ -327,6 +331,9 @@ handle_returned_stb(Msg, State) ->
                     %% A returned STB we cannot decode is a build that did not
                     %% produce a usable tunnel: charge and announce it so the
                     %% failure is visible instead of being silently dropped.
+                    logger:info("tunnel build invalid: returned STB decode failed (msg_id=~p)", [
+                        MsgID
+                    ]),
                     i2p_tunnel_outcome:failed(inbound, invalid),
                     State0
             end
@@ -410,15 +417,81 @@ tick_backoff(State) ->
 %% Without the reliability store running, `f:i2p_peer_rep:avoided/1` answers
 %% `false` for everyone and the first `Len` closest are returned, unchanged
 %% from distance-only selection.
+%%
+%% Candidates without a usable address (no published NTCP2 or SSU2 address, or
+%% carrying the unreachable/hidden caps `U`/`H`) are dropped before selection,
+%% matching i2pd, which never uses such routers as tunnel hops. When no usable
+%% router exists at all, selection falls back to the full candidate set so a
+%% build is never starved over address availability.
 -spec select_hops(i2p_crypto:hash(), pos_integer()) -> [i2p_crypto:hash()].
 select_hops(OurHash, Len) ->
     Candidates = i2p_netdb_srv:closest(OurHash, Len + 1 + ?SELECT_MARGIN) -- [OurHash],
+    Usable = [H || H <- Candidates, usable_hop(H)],
+    Pool =
+        case Usable of
+            [] -> Candidates;
+            _ -> Usable
+        end,
     {Reliable, Avoided} = lists:partition(
         fun(Hash) -> not i2p_peer_rep:avoided(Hash) end,
-        Candidates
+        Pool
     ),
     TopUp = lists:sublist(Avoided, max(0, Len - length(Reliable))),
     Reliable ++ TopUp.
+
+%% usable_hop/1 — whether a router can actually be used as a tunnel hop: it
+%% must carry no unreachable/hidden caps and publish at least one NTCP2 or
+%% SSU2 address a peer can dial.
+-spec usable_hop(i2p_crypto:hash()) -> boolean().
+usable_hop(Hash) ->
+    case i2p_netdb_srv:find(Hash) of
+        {ok, RI} -> usable_router(RI);
+        not_found -> false
+    end.
+
+%% usable_router/1 — router-level predicate behind `f:usable_hop/1`.
+-spec usable_router(i2p_router_info:router_info()) -> boolean().
+usable_router(RI) ->
+    Caps = maps:get(<<"caps">>, i2p_router_info:options(RI), <<>>),
+    case caps_unreachable(Caps) of
+        true ->
+            false;
+        false ->
+            has_published_ntcp2(RI) orelse has_published_ssu2(RI)
+    end.
+
+%% has_published_ntcp2/1 — at least one NTCP2 address carrying a host and not
+%% marked unreachable at the address level.
+-spec has_published_ntcp2(i2p_router_info:router_info()) -> boolean().
+has_published_ntcp2(RI) ->
+    lists:any(
+        fun(Addr) ->
+            maps:get(transport, Addr, undefined) =:= <<"NTCP2">> andalso
+                maps:is_key(<<"host">>, maps:get(options, Addr, #{})) andalso
+                not addr_caps_unreachable(maps:get(options, Addr, #{}))
+        end,
+        i2p_router_info:addresses(RI)
+    ).
+
+%% has_published_ssu2/1 — an SSU2 address reporting a published host/port.
+-spec has_published_ssu2(i2p_router_info:router_info()) -> boolean().
+has_published_ssu2(RI) ->
+    case i2p_router_info:ssu2_address_options(RI) of
+        {ok, #{published := true}} -> true;
+        _ -> false
+    end.
+
+%% caps_unreachable/1 — router-level caps containing U or H.
+-spec caps_unreachable(binary()) -> boolean().
+caps_unreachable(Caps) ->
+    binary:match(Caps, <<$U>>) =/= nomatch orelse
+        binary:match(Caps, <<$H>>) =/= nomatch.
+
+%% addr_caps_unreachable/1 — address-level caps containing U or H.
+-spec addr_caps_unreachable(map()) -> boolean().
+addr_caps_unreachable(Opts) ->
+    Caps = maps:get(<<"caps">>, Opts, <<>>),
+    caps_unreachable(Caps).
 
 %% pick_reply_path/2 — the OBEP sends the OTBRM back through one of our
 %% active inbound tunnels; its gateway hop and receive ID name the path.
@@ -591,10 +664,16 @@ finish_build(Build, Records, State) ->
                 false ->
                     %% At least one hop rejected or dropped silently; the
                     %% tunnel is unusable — drop the whole build.
+                    RejectedHop = first_rejected_hop(Rets),
+                    logger:info(
+                        "tunnel build rejected: outbound hop ~p of ~p returned ~p",
+                        [RejectedHop, length(Rets), lists:nth(RejectedHop, Rets)]
+                    ),
                     i2p_tunnel_outcome:failed(outbound, rejected),
                     State
             end;
         error ->
+            logger:info("tunnel build invalid: outbound reply decode failed"),
             i2p_tunnel_outcome:failed(outbound, invalid),
             State
     end.
@@ -649,6 +728,7 @@ finish_inbound(Build, Records, State) ->
     NumReal = length(HopKeys),
     case process_inbound_records(Records, NumReal, HopKeys, Local) of
         error ->
+            logger:info("tunnel build invalid: inbound record processing failed"),
             i2p_tunnel_outcome:failed(inbound, invalid),
             State;
         ok ->
@@ -710,4 +790,14 @@ process_inbound_records(Records, NumReal, HopKeys, Local) ->
                 {true, {ok, _, _, _}} -> ok;
                 _ -> error
             end
+    end.
+
+%% first_rejected_hop/1 — 1-based index of the first non-zero ret code in an
+%% outbound build reply; `1` when none is non-zero (should not happen on the
+%% rejected path, but keeps the index in range).
+-spec first_rejected_hop([non_neg_integer()]) -> pos_integer().
+first_rejected_hop(Rets) ->
+    case lists:dropwhile(fun(R) -> R =:= 0 end, Rets) of
+        [] -> 1;
+        _ -> length(Rets) - length(lists:dropwhile(fun(R) -> R =:= 0 end, Rets)) + 1
     end.

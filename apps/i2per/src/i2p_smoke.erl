@@ -54,7 +54,8 @@ must actually be reachable for remote peers to appear.
     port := inet:port_number(),
     live => boolean(),
     host => binary(),
-    reseed => term()
+    reseed => term(),
+    profile => firewalled | reachable
 }.
 
 -doc """
@@ -92,9 +93,11 @@ boot(Opts) ->
     Port = maps:get(port, Opts),
     Host = maps:get(host, Opts, <<"127.0.0.1">>),
     Live = maps:get(live, Opts, false),
+    Profile = maps:get(profile, Opts, firewalled),
+    Reachable = (Profile =:= reachable),
     {ok, Id} = i2p_identity:ensure_identity(Dir),
     _ = application:load(i2per),
-    ok = application:set_env(i2per, ntcp2_published, Live =:= false),
+    ok = application:set_env(i2per, ntcp2_published, (not Live) orelse Reachable),
     Local = i2p_identity:build_local(Id, Host, Port, maps:get(sign_seed, Id)),
     Reseed =
         case Live of
@@ -110,7 +113,12 @@ boot(Opts) ->
     ok = application:set_env(i2per, seeds, Seeds),
     ok = application:set_env(i2per, host, Host),
     ok = application:set_env(i2per, port, Port),
-    ok = application:set_env(i2per, allow_private_host, true),
+    AllowPrivate =
+        case Live of
+            false -> true;
+            true -> not Reachable
+        end,
+    ok = application:set_env(i2per, allow_private_host, AllowPrivate),
     ok = application:set_env(i2per, reseed, Reseed),
     ok = application:set_env(i2per, live_network, Live),
     ok =
@@ -155,6 +163,7 @@ Output: the smoke report as a JSON map, one field per observable.
 report(Opts) ->
     WindowMs = maps:get(window_ms, Opts),
     Live = maps:get(live, Opts, false),
+    Profile = maps:get(profile, Opts, firewalled),
     ok = boot(Opts),
     try
         ok = await_reseed(Live),
@@ -165,6 +174,8 @@ report(Opts) ->
         OwnHash = i2p_peer:router_hash(),
         Status = i2p_peer:status(),
         Growth = erlang:max(0, Ri1 - Ri0),
+        Reachability = i2p_ssu2_reachability:status(),
+        ReachabilityDetail = i2p_ssu2_reachability:detail(),
         %% Local tunnels this router has built or is actively carrying: the
         %% outbound and inbound maps are the tunnels we created, as opposed to
         %% `transit`, which is traffic we relay for others. A NATed router can
@@ -212,7 +223,11 @@ report(Opts) ->
             <<"active_tunnels">> => TunnelsActive,
             <<"ssu2_sessions">> => Ssu2Sessions,
             <<"ssu2_session_count">> => Ssu2Sessions,
-            <<"ssu2_sessions_count">> => Ssu2Sessions
+            <<"ssu2_sessions_count">> => Ssu2Sessions,
+            <<"reachability">> => atom_to_binary(Reachability, utf8),
+            <<"reachability_status">> => atom_to_binary(Reachability, utf8),
+            <<"reachability_detail">> => ReachabilityDetail,
+            <<"profile">> => atom_to_binary(Profile, utf8)
         }
     after
         ok = shutdown()

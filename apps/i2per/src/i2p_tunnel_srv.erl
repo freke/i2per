@@ -759,6 +759,10 @@ handle_info({build_timeout, MsgID}, #{pending := Pending, pending_in := PendingI
                 failures => maps:get(failures, Streak),
                 paused_ticks => maps:get(paused_ticks, Streak)
             }),
+            logger:info(
+                "tunnel build timeout: msg_id=~p direction=~p pool=~p first_hop=~p",
+                [MsgID, Direction, Pool, FirstHop]
+            ),
             {noreply, BackoffState}
     end;
 handle_info(sweep, State) ->

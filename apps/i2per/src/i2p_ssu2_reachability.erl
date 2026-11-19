@@ -135,6 +135,7 @@ handle_cast(_Other, State) ->
     {noreply, State}.
 
 handle_info({event, {peertest_result, AddrType, {Rung, Reason}}}, State) ->
+    logger:info("SSU2 peer test ~p: rung=~p reason=~p", [AddrType, Rung, Reason]),
     {noreply, fold_result(AddrType, Rung, Reason, State)};
 handle_info({event, {external_address, _AddrType, {Ip, Port}}}, State) ->
     forward_external_address(Ip, Port),

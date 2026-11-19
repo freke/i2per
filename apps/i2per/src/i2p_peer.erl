@@ -1077,7 +1077,20 @@ publish_external_address(Host, Port, State) when is_binary(Host), Host =/= <<>> 
                 true ->
                     State;
                 false ->
-                    logger:info("SSU2 external address published: ~s:~p", [Host, Port]),
+                    Ssu2Port =
+                        case Port of
+                            undefined ->
+                                case maps:get(ssu2_addr, Local, undefined) of
+                                    #{options := #{<<"port">> := P}} when is_integer(P) -> P;
+                                    _ -> maps:get(port, Local, undefined)
+                                end;
+                            _ ->
+                                Port
+                        end,
+                    logger:info(
+                        "external address published: host=~s ntcp2_port=~p ssu2_port=~p",
+                        [Host, maps:get(port, Local, undefined), Ssu2Port]
+                    ),
                     NewLocal = i2p_identity:rebuild_with_published_address(Local, Host, Port),
                     floodfill_publish(State#{local := NewLocal})
             end
