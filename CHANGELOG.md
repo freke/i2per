@@ -17,6 +17,13 @@ CI refuses a tag that disagrees.
 
 ### Fixed
 
+- A tunnel pool whose inbound builds kept timing out starved the outbound arm
+  forever: the outbound tick fell back to building another inbound reply path,
+  so no outbound STB was ever sent and no outbound build outcome was recorded.
+  After three consecutive timeouts the outbound arm now names our own router with
+  `next-tunnel-ID = 0` and delivers the OTBRM directly, restoring outbound
+  progress until an inbound reply path works again (#ZA4KMKD).
+
 - An SSU2 peer test now reports Charlie's observed external endpoint whenever
   message 7 arrives, not only when the test concludes `reachable`, so a router
   behind NAT can learn the public address it must assert before its first

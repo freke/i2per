@@ -11,7 +11,9 @@ generate fresh tunnel IDs, encrypt per-record build requests via `m:i2p_ecies`,
 wrap them in garlic via `m:i2p_garlic`, and send the STB (type 25) to the
 first hop through `m:i2p_peer`. Replies are matched by I2NP message ID and
 peeled via `m:i2p_tunnel:process_otbrm/2`; an all-zero ret-code set activates
-the tunnel.
+the tunnel. Outbound replies normally ride one of our inbound tunnels. When
+that reply path keeps timing out, a bounded fallback sends the OTBRM straight
+to our router instead, so outbound builds still make progress.
 
 ## Usage
 
@@ -122,7 +124,11 @@ Output: the updated state with the build tagged `Pool`; it is queued into
 the matching pool's pending map and, on success, activates in that pool
 (`tunnels` / `exploratory`). Reply paths prefer a tunnel from the same pool
 (an exploratory outbound builds an exploratory inbound first when none is
-active). Hops are selected from the closest NetDb routers.
+active). After `?BACKOFF_AFTER` consecutive timeouts in the pool, an outbound
+build with no active reply tunnel falls back to direct router delivery
+(next-tunnel-ID 0) instead of queuing another inbound build, so outbound
+progress is not starved when inbound builds keep failing. Hops are selected
+from the closest NetDb routers.
 `m:i2p_peer_rep` marks unreliable peers as skipped whenever enough reliable
 candidates remain.
 """.
@@ -497,10 +503,17 @@ addr_caps_unreachable(Opts) ->
 %% active inbound tunnels; its gateway hop and receive ID name the path.
 %% Exploratory builds prefer an exploratory inbound tunnel so the lookup pool
 %% stays self-contained, falling back to the client pool only when no
-%% exploratory inbound is active.
+%% exploratory inbound is active. With no active inbound tunnel the first
+%% attempts still fail so the caller builds the missing reply path; once the
+%% pool has timed out `?BACKOFF_AFTER` times in a row, the reply goes straight
+%% to our router (tunnel ID 0) instead. That bounded fallback keeps outbound
+%% builds from being starved when every inbound build fails, at the price of
+%% naming our router hash in the OBEP's record only after normal replies have
+%% already proved unreliable.
 -spec pick_reply_path(i2p_tunnel_srv:tunnel_srv_state(), pool()) ->
     {ok, {i2p_crypto:hash(), 0..16#FFFFFFFF}} | error.
-pick_reply_path(State, Pool) ->
+pick_reply_path(#{local := Local} = State, Pool) ->
+    OurHash = maps:get(hash, Local),
     InboundMap =
         case Pool of
             exploratory ->
@@ -515,12 +528,25 @@ pick_reply_path(State, Pool) ->
         end,
     case map_size(InboundMap) of
         0 ->
-            error;
+            case direct_reply_allowed(Pool, State) of
+                true -> {ok, {OurHash, 0}};
+                false -> error
+            end;
         _ ->
             [Entry | _] = maps:values(InboundMap),
             #{router_hashes := [IbgwHash | _], tunnel_ids := [IbgwRecvID | _]} = Entry,
             {ok, {IbgwHash, IbgwRecvID}}
     end.
+
+%% direct_reply_allowed/2 — whether a pool's consecutive-timeout streak has
+%% reached the point where direct router delivery is preferable to another
+%% inbound attempt. A successful build clears the streak, so the fallback
+%% switches itself off as soon as an inbound reply path works again.
+-spec direct_reply_allowed(pool(), i2p_tunnel_srv:tunnel_srv_state()) -> boolean().
+direct_reply_allowed(Pool, State) ->
+    Backoffs = maps:get(build_backoff, State, #{}),
+    Entry = maps:get(Pool, Backoffs, #{failures => 0}),
+    maps:get(failures, Entry, 0) >= ?BACKOFF_AFTER.
 
 -spec do_build_outbound(
     [i2p_crypto:hash()],
@@ -562,7 +588,8 @@ do_build_outbound(SelectedHashes, Base, {ReplyHash, ReplyTunID}, State, Len, Poo
                 router_hashes => lists:reverse(SelectedHashes),
                 hop_keys => CreatorHops,
                 timer_ref => TimerRef,
-                pool => Pool
+                pool => Pool,
+                reply_path => {ReplyHash, ReplyTunID}
             },
             State#{
                 pending := maps:put(MsgID, Build, Pending),

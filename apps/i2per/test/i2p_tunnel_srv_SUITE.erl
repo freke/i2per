@@ -26,6 +26,7 @@
     one_hop_inbound_build_activates/1,
     inbound_data_delivery/1,
     rgarlic_reply_activation/1,
+    direct_reply_activation/1,
     tg_gateway_injection/1,
     garlic_db_store_router_dispatch/1,
     garlic_db_store_lease_dispatch/1,
@@ -38,6 +39,8 @@
     otbrm_roundtrip/1,
     pool_disabled_without_env/1,
     pool_queues_builds_to_target/1,
+    pool_waits_for_reply_path_before_timeout_streak/1,
+    pool_direct_reply_after_timeout_streak/1,
     pick_returns_active_entry/1,
     demand_builds_demanded_inbound_length/1,
     demand_builds_demanded_outbound_length/1,
@@ -84,6 +87,7 @@ all() ->
         one_hop_inbound_build_activates,
         inbound_data_delivery,
         rgarlic_reply_activation,
+        direct_reply_activation,
         tg_gateway_injection,
         garlic_db_store_router_dispatch,
         garlic_db_store_lease_dispatch,
@@ -96,6 +100,8 @@ all() ->
         otbrm_roundtrip,
         pool_disabled_without_env,
         pool_queues_builds_to_target,
+        pool_waits_for_reply_path_before_timeout_streak,
+        pool_direct_reply_after_timeout_streak,
         pick_returns_active_entry,
         demand_builds_demanded_inbound_length,
         demand_builds_demanded_outbound_length,
@@ -985,6 +991,49 @@ rgarlic_reply_activation(_Config) ->
         stop_tunnel_srv(Pid)
     end.
 
+%% After the direct-reply threshold, an outbound build names our own router
+%% with tunnel ID 0. The OBEP sends the OTBRM straight back, without any
+%% inbound tunnel or RGarlic wrapper, and the build still activates.
+direct_reply_activation(_Config) ->
+    [Local | Hops] = [make_router() || _ <- lists:seq(1, 4)],
+    lists:foreach(fun(R) -> store_netdb(maps:get(ri, R)) end, [Local | Hops]),
+    register_mock_peer(self()),
+    {Pid, _Local} = start_tunnel_srv(Local),
+    try
+        ok = inject_build_backoff(client, backoff_entry(3)),
+        ok = i2p_tunnel_srv:build_outbound(),
+
+        RoutersByHash = maps:from_list([{maps:get(hash, R), R} || R <- Hops]),
+        {OutIbgwHash, GarlicMsg} = await_build_garlic(),
+        {MsgID, Records} = stb_from_garlic(GarlicMsg, maps:get(OutIbgwHash, RoutersByHash)),
+        #{pending := Pending} = i2p_tunnel_srv:status(),
+        #{MsgID := Build} = Pending,
+        ?assertEqual({maps:get(hash, Local), 0}, maps:get(reply_path, Build)),
+        TunnelIds = maps:get(tunnel_ids, Build),
+
+        Stop = fun(Info, _Next) -> maps:get(role, Info) =:= endpoint end,
+        {_Infos, FinalRecords} = forward_stb(RoutersByHash, OutIbgwHash, Records, Stop),
+        OTBRM = i2p_i2np:outbound_tunnel_build_reply(FinalRecords),
+        Msg = #{
+            type => 26,
+            msg_id => MsgID,
+            expiration => erlang:system_time(second) + 60,
+            body => maps:get(body, OTBRM)
+        },
+        i2p_tunnel_srv ! {i2np, self(), crypto:strong_rand_bytes(32), Msg},
+
+        FirstTunID = hd(TunnelIds),
+        ok = await_outbound(FirstTunID),
+        #{pending := Pending1, tunnels := Tunnels} = i2p_tunnel_srv:status(),
+        ?assertEqual(#{}, Pending1),
+        [{FirstTunID, Entry}] = maps:to_list(Tunnels),
+        ?assertEqual(TunnelIds, maps:get(tunnel_ids, Entry)),
+        ?assert(is_process_alive(whereis(i2p_tunnel_srv)))
+    after
+        unregister_peer(),
+        stop_tunnel_srv(Pid)
+    end.
+
 %%%%%%%%% TunnelGateway: transit entry with the inbound-gateway flag %%%%%%%%%
 
 %% TG injection targets our inbound-gateway transit slot: the entry was
@@ -1549,6 +1598,51 @@ pool_queues_builds_to_target(_Config) ->
         stop_tunnel_srv(Pid)
     end.
 
+%% Before the timeout streak reaches the threshold, a pool with no active
+%% inbound tunnel still builds only the missing reply path: the outbound arm
+%% must not reveal our router hash in a build request just because one build
+%% was slow.
+pool_waits_for_reply_path_before_timeout_streak(_Config) ->
+    Router = make_router(),
+    ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    {Pid, _Local} = start_tunnel_srv(Router),
+    try
+        ok = application:set_env(?APP, tunnel_pool, #{outbound => 1, inbound => 1}),
+        seed_netdb(4),
+        ok = inject_build_backoff(client, backoff_entry(2)),
+        i2p_tunnel_srv ! pool_tick,
+        #{pending := Pending, pending_in := PendingIn} = i2p_tunnel_srv:status(),
+        ?assertEqual(#{}, Pending),
+        ?assertEqual(1, maps:size(PendingIn))
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
+%% Once inbound builds have timed out three times in a row, the outbound arm
+%% must queue an outbound build instead of another inbound fallback. The
+%% direct reply path is exercised end-to-end by rgarlic_reply_activation;
+%% this case pins the starvation fix at the pool seam.
+pool_direct_reply_after_timeout_streak(_Config) ->
+    Router = make_router(),
+    ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    {Pid, Local} = start_tunnel_srv(Router),
+    try
+        ok = application:set_env(?APP, tunnel_pool, #{outbound => 1, inbound => 1}),
+        seed_netdb(4),
+        ok = inject_build_backoff(client, backoff_entry(3)),
+        i2p_tunnel_srv ! pool_tick,
+        #{pending := Pending, pending_in := PendingIn} = i2p_tunnel_srv:status(),
+        ?assertEqual(1, maps:size(Pending)),
+        ?assertEqual(1, maps:size(PendingIn)),
+        [OutBuild] = maps:values(Pending),
+        ?assertEqual(
+            {maps:get(hash, Local), 0},
+            maps:get(reply_path, OutBuild)
+        )
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
 %% An injected outbound entry is returned by pick_outbound/0.
 pick_returns_active_entry(_Config) ->
     Router = make_router(),
@@ -1693,6 +1787,23 @@ inject_pending_inbound_build(MsgID, Build) ->
         State#{pending_in := maps:put(MsgID, Build, PendingIn)}
     end),
     ok.
+
+%% inject_build_backoff/2 — seed a pool's timeout streak without waiting for
+%% three real 30 s build timeouts. Enough to pin the direct-reply threshold.
+inject_build_backoff(Pool, Entry) ->
+    sys:replace_state(i2p_tunnel_srv, fun(#{build_backoff := Backoffs} = State) ->
+        State#{build_backoff := maps:put(Pool, Entry, Backoffs)}
+    end),
+    ok.
+
+%% backoff_entry/1 — a timeout streak with no ticks left paused, so the next
+%% pool tick actually runs its arms.
+backoff_entry(Failures) ->
+    #{
+        failures => Failures,
+        paused_ticks => 0,
+        last_hop => crypto:strong_rand_bytes(32)
+    }.
 
 %% inject_outbound_entry/2 — insert an active outbound tunnel entry.
 inject_outbound_entry(TunID, Entry) ->

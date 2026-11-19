@@ -456,8 +456,11 @@ send_to(LsBin, LS, Targets) ->
 %% per direction each. App env `tunnel_pool` counts active plus pending
 %% builds; while an inbound build is still in flight the outbound arm waits
 %% so its fallback (build the missing reply path first) does not queue a
-%% duplicate inbound every tick. Without the app env this is a no-op
-%% (manual-builds-only mode).
+%% duplicate inbound every tick. Once the pool's timeout streak reaches the
+%% direct-reply threshold, that fallback becomes a direct OTBRM delivery to
+%% our own router, so the outbound arm no longer waits on a reply path that
+%% keeps failing. Without the app env this is a no-op (manual-builds-only
+%% mode).
 -spec pool_tick_base(i2p_tunnel_srv:tunnel_srv_state()) ->
     i2p_tunnel_srv:tunnel_srv_state().
 pool_tick_base(State) ->

@@ -39,9 +39,11 @@ that the next hop is the originator. When the modified type-25 message
 returns, we peel the real slots' reply layers, validate our fake record by
 opening it, and activate the tunnel keyed by our endpoint receive ID.
 
-Outbound builds use an active inbound tunnel as their reply path. The reply
-is delivered through that inbound gateway and activates the outbound tunnel
-when every ret code is zero.
+Outbound builds normally use an active inbound tunnel as their reply path.
+The reply is delivered through that inbound gateway and activates the
+outbound tunnel when every ret code is zero. If a pool's inbound builds time
+out repeatedly, `m:i2p_tunnel_build` falls back to direct router delivery for
+its OTBRM so outbound builds are not starved while the reply path is broken.
 ## Transit tunnels (hop role)
 
 Incoming type-25 messages are processed with
@@ -112,11 +114,12 @@ When app env `i2per` -> `tunnel_pool` carries a targets map
 those counts: it counts active plus pending builds per direction and queues
 at most one build per direction per tick until the target is met. Outbound
 builds name an active inbound tunnel as their reply path, so the pool
-bootstraps inbound first exactly like manual builds. Without the env the
-manager only builds on explicit `f:build_outbound/0` / `f:build_inbound/0`.
-A pool whose builds keep timing out is paused for a bounded number of ticks
-instead of re-spending the full build timeout each round; a completed build
-lifts the pause.
+bootstraps inbound first exactly like manual builds; after a bounded streak of
+timeouts the reply path falls back to direct router delivery so the outbound
+arm keeps making progress. Without the env the manager only builds on
+explicit `f:build_outbound/0` / `f:build_inbound/0`. A pool whose builds keep
+timing out is paused for a bounded number of ticks instead of re-spending the
+full build timeout each round; a completed build lifts the pause.
 
 ## Exploratory pool
 
@@ -263,13 +266,19 @@ signing seed needed to rebuild it, and when the current lease expires
     in_len => pos_integer()
 }.
 
--doc "A pending outbound tunnel build awaiting its OTBRM reply.".
+-doc """
+A pending outbound tunnel build awaiting its OTBRM reply.
+
+`reply_path` records the gateway hash and receive ID named in the OBEP's
+record, or our own hash with tunnel ID 0 for the direct reply fallback.
+""".
 -type pending_build() :: #{
     tunnel_ids := [0..16#FFFFFFFF],
     router_hashes := [i2p_crypto:hash()],
     hop_keys := [i2p_ecies:hop_build_keys()],
     timer_ref := reference(),
-    pool := i2p_tunnel_build:pool()
+    pool := i2p_tunnel_build:pool(),
+    reply_path => {i2p_crypto:hash(), 0..16#FFFFFFFF}
 }.
 
 -doc "A pending inbound tunnel build awaiting our own STB to come back.".
