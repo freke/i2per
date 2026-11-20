@@ -61,8 +61,8 @@ and republishes it to the three closest floodfills.
 At boot the manager fires a one-shot, bounded floodfill-discovery kick (a
 short delay after `init`, `?FLOODFILL_DISCOVERY_KICK_MS` default, overridable
 via app env `i2per` -> `floodfill_discovery_delay_ms`). It selects at most
-three eligible floodfills and sends exploratory lookups toward them; when the
-NetDb has no eligible floodfill yet it falls back to at most three dialable
+four eligible floodfills and sends exploratory lookups toward them; when the
+NetDb has no eligible floodfill yet it falls back to at most four dialable
 known seeds. The reseed worker calls `f:discover/0` after its RouterInfos have
 traversed the manager, so the same bounded discovery runs after a successful
 fresh-client reseed instead of relying on a boot-time race. Incoming
@@ -193,17 +193,17 @@ i2p_peer:stop().
 %% restarted against a populated NetDb grows its peer set instead of sitting
 %% at three. App env `peer_topup_delay_ms` / `peer_topup_interval_ms`
 %% override.
--define(PEER_TOPUP_BATCH, 3).
--define(PEER_TOPUP_TARGET, 10).
+-define(PEER_TOPUP_BATCH, 5).
+-define(PEER_TOPUP_TARGET, 20).
 -define(PEER_TOPUP_INTERVAL_MS, 1000).
 %% Periodic NetDb exploration: re-run the boot floodfill discovery on an
 %% interval so a long-running router keeps queuing exploratory RouterInfo
 %% lookups instead of sitting at its reseed bundle. App env
 %% `peer_exploration_delay_ms` / `peer_exploration_interval_ms` override.
 -define(PEER_EXPLORATION_DELAY_MS, 2000).
--define(PEER_EXPLORATION_INTERVAL_MS, 120000).
--define(DISCOVERY_FLOODFILL_COUNT, 3).
--define(DISCOVERY_NON_FLOODFILL_COUNT, 3).
+-define(PEER_EXPLORATION_INTERVAL_MS, 60000).
+-define(DISCOVERY_FLOODFILL_COUNT, 4).
+-define(DISCOVERY_NON_FLOODFILL_COUNT, 4).
 %% The periodic re-test interval of the peer-test policy: every newly
 %% established SSU2 session is tested on connect, and this timer draws a fresh
 %% Bob from connected peers between connects — on-connect alone is
@@ -436,9 +436,9 @@ learn_ri(RI) ->
 -doc """
 Start bounded discovery from the current NetDb.
 
-Input: none. Output: `ok`. The peer manager chooses at most three eligible
+Input: none. Output: `ok`. The peer manager chooses at most four eligible
 floodfills and queues exploratory lookups. If the NetDb has no eligible
-floodfill yet, it tries up to three known seed routers.
+floodfill yet, it tries up to four known seed routers.
 """.
 -spec discover() -> ok.
 discover() ->
@@ -2459,7 +2459,7 @@ answer_over_conn(ConnPid, Transport, #{key := Key, type := Type, excluded := Exc
 lookup_reply(routerinfo, Key, Excluded) ->
     case i2p_netdb_srv:find(Key) of
         {ok, RI} -> {store_ri, RI};
-        not_found -> {search, i2p_netdb_srv:closest(Key, 4) -- Excluded}
+        not_found -> {search, i2p_netdb_srv:closest(Key, 8) -- Excluded}
     end;
 lookup_reply(leaseset, Key, Excluded) ->
     case i2p_netdb_srv:find_ls(Key) of
@@ -2476,13 +2476,13 @@ lookup_reply(leaseset, Key, Excluded) ->
                         not_found ->
                             case i2p_netdb_srv:find_ls_7(Key) of
                                 {ok, Bin7} -> {store_ls, {ls7, Bin7}};
-                                not_found -> {search, i2p_netdb_srv:closest(Key, 4) -- Excluded}
+                                not_found -> {search, i2p_netdb_srv:closest(Key, 8) -- Excluded}
                             end
                     end
             end
     end;
 lookup_reply(_AnyOrExploratory, Key, Excluded) ->
-    {search, i2p_netdb_srv:closest(Key, 4) -- Excluded}.
+    {search, i2p_netdb_srv:closest(Key, 8) -- Excluded}.
 
 -doc """
 Answer a tunnel-replied DatabaseLookup.
@@ -2790,7 +2790,7 @@ discovery_candidates(#{our_hash := OurHash, known := Known, seed_order := Seeds}
             %% instead would pick three at random, so `seed_order` is the
             %% ranking and `known` is only consulted for the RouterInfo.
             lists:sublist(
-                [Hash || Hash <- Seeds, dialable_in_known(Hash, Known)], 3
+                [Hash || Hash <- Seeds, dialable_in_known(Hash, Known)], 4
             );
         _ ->
             Combined

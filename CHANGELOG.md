@@ -57,6 +57,14 @@ CI refuses a tag that disagrees.
   and a loopback-bound dial to a non-loopback peer falls back to NTCP2 at once
   with a `{local_address_unroutable, Host}` park reason (#G6VD536).
 
+- NetDb growth lagged i2pd in the same window (75 vs 144 routers): exploration
+  now runs every 60 s instead of 120 s, probes 4 floodfills and 4
+  non-floodfills per pass instead of 3, returns up to 8 peers per
+  DatabaseSearchReply instead of 4, peer top-up now targets 20 managed peers
+  (batch 5) instead of 10 (batch 3), and RouterInfos learned from an SSU2
+  peer test are stored in the NetDb instead of being used only for the test
+  (#QVPGBAY).
+
 - UPnP discovery queried only `InternetGatewayDevice:1`, so gateways that answer
   only `InternetGatewayDevice:2`, `upnp:rootdevice` or `ssdp:all` were missed
   and the router reported `no_gateway` even when a gateway was present; every

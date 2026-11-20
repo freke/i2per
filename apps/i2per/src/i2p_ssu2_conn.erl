@@ -2144,6 +2144,12 @@ forward_block(B, {Acc, State}) ->
 cache_pt_target(RIData, State = #{pt_target := undefined}) ->
     case i2p_router_info:decode(RIData) of
         {ok, RI} ->
+            %% A peer test exposes the tested peer's RouterInfo (Charlie's,
+            %% or Alice's from a Charlie-side session) as an I2NP block. Store
+            %% it in the NetDb so the hop pool learns a quality candidate it
+            %% would otherwise only see if the same router arrived through an
+            %% inbound DatabaseStore (#QVPGBAY).
+            _ = i2p_peer:learn_ri(RI),
             case i2p_router_info:ssu2_address_options(RI) of
                 {ok, Opts} ->
                     State1 = State#{pt_target => Opts},
