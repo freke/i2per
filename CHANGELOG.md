@@ -37,6 +37,13 @@ CI refuses a tag that disagrees.
   `next-tunnel-ID = 0` and delivers the OTBRM directly, restoring outbound
   progress until an inbound reply path works again (#ZA4KMKD).
 
+- SSU2 dial selection now prefers routers with a directly published address
+  (NTCP2, or a published SSU2 address) over firewalled routers that can only be
+  reached through introducer machinery, and drops routers with no dialable
+  address from top-up passes. This reduces SSU2 handshake timeouts on the live
+  network by avoiding introducer-backed dials unless no directly dialable peer
+  is available (#5QNW2Y1).
+
 - An SSU2 peer test now reports Charlie's observed external endpoint whenever
   message 7 arrives, not only when the test concludes `reachable`, so a router
   behind NAT can learn the public address it must assert before its first

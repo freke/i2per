@@ -2777,7 +2777,11 @@ discovery_candidates(#{our_hash := OurHash, known := Known, seed_order := Seeds}
     %% regions of the keyspace floodfills do not cover), so a pass reaches
     %% routers a floodfill-only selection never touches. Deduplicate in case a
     %% hash appears in both sets.
-    Combined = Floodfills ++ [H || H <- NonFloodfills, not lists:member(H, Floodfills)],
+    Combined0 = Floodfills ++ [H || H <- NonFloodfills, not lists:member(H, Floodfills)],
+    %% Prefer routers we can dial directly when probing, so discovery does not
+    %% spend its candidate slots on firewalled peers reached only via
+    %% introducers. All candidates are retained as a fallback. See #5QNW2Y1.
+    Combined = prefer_directly_dialable_list(Combined0),
     case Combined of
         [] ->
             %% **`seed_order`, not `known`.** This is the fallback for a router
@@ -2805,6 +2809,64 @@ dialable_ri(RI) ->
         _ ->
             i2p_identity:ssu2_preferred() andalso
                 i2p_router_info:ssu2_address_options(RI) =/= error
+    end.
+
+%% A *directly* dialable router publishes a concrete address we can reach
+%% without introducer machinery: an NTCP2 address, or a published (non-
+%% firewalled) SSU2 address. Firewalled routers whose only SSU2 address is
+%% introducer-backed are still `dialable_ri/1` (they can be reached through a
+%% Charlie), but dialling them is slower and far more likely to time out, so
+%% dial selection prefers the directly dialable set and only falls back to the
+%% introducer-backed set when it has to. See #5QNW2Y1.
+-spec directly_dialable_ri(i2p_router_info:router_info()) -> boolean().
+directly_dialable_ri(RI) ->
+    case i2p_router_info:ntcp2_connector(RI) of
+        {ok, _} ->
+            true;
+        _ ->
+            i2p_identity:ssu2_preferred() andalso
+                case i2p_router_info:ssu2_address_options(RI) of
+                    {ok, #{published := true}} -> true;
+                    _ -> false
+                end
+    end.
+
+%% Sort a list of NetDb hashes so directly dialable routers come first and
+%% non-dialable routers are dropped. NetDb access is guarded so callers that
+%% run without the service (unit tests) keep the input order.
+-spec sort_dialable_candidates([i2p_crypto:hash()]) -> [i2p_crypto:hash()].
+sort_dialable_candidates(Hashes) ->
+    case whereis(i2p_netdb_srv) of
+        undefined ->
+            Hashes;
+        _ ->
+            Dialable = [H || H <- Hashes, dialable_hash(H)],
+            {Direct, Firewalled} = lists:partition(fun directly_dialable_hash/1, Dialable),
+            Direct ++ Firewalled
+    end.
+
+-spec dialable_hash(i2p_crypto:hash()) -> boolean().
+dialable_hash(Hash) ->
+    case i2p_netdb_srv:find(Hash) of
+        {ok, RI} -> dialable_ri(RI);
+        not_found -> false
+    end.
+
+-spec directly_dialable_hash(i2p_crypto:hash()) -> boolean().
+directly_dialable_hash(Hash) ->
+    case i2p_netdb_srv:find(Hash) of
+        {ok, RI} -> directly_dialable_ri(RI);
+        not_found -> false
+    end.
+
+-spec prefer_directly_dialable_list([i2p_crypto:hash()]) -> [i2p_crypto:hash()].
+prefer_directly_dialable_list(Hashes) ->
+    case whereis(i2p_netdb_srv) of
+        undefined ->
+            Hashes;
+        _ ->
+            {Direct, Rest} = lists:partition(fun directly_dialable_hash/1, Hashes),
+            Direct ++ Rest
     end.
 
 %% App-env override for the boot kick delay; falls back to the default.
@@ -2887,12 +2949,19 @@ peer_topup(State) ->
                     State;
                 _ ->
                     NetDbHashes = i2p_netdb_srv:keys(),
-                    Candidates = [
+                    Candidates0 = [
                         H
                      || H <- NetDbHashes,
                         H =/= OurHash,
                         not maps:is_key(H, Peers)
                     ],
+                    %% Prefer routers we can dial directly (published NTCP2 or
+                    %% published SSU2) over firewalled/introducer-backed ones,
+                    %% and drop routers with no dialable address at all, so a
+                    %% top-up pass does not spend its dial budget on peers that
+                    %% can only be reached through a Charlie (those dials time
+                    %% out far more often). See #5QNW2Y1.
+                    Candidates = sort_dialable_candidates(Candidates0),
                     Batch = min(?PEER_TOPUP_BATCH, ?PEER_TOPUP_TARGET - ManagedCount),
                     ToDial = lists:sublist(Candidates, Batch),
                     lists:foldl(fun connect_to_hash/2, State, ToDial)
