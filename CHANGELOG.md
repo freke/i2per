@@ -17,6 +17,17 @@ CI refuses a tag that disagrees.
 
 ### Fixed
 
+- Live inbound and outbound tunnel builds timed out every time (12/12 in 300s):
+  no client tunnels, no LeaseSet, no SAM. The build STB travelled as a garlic
+  clove with `{router, Hash}` delivery inside an already router-directed
+  ECIES/Noise-N envelope, and i2pd's ECIES clove handler
+  (`GarlicDestination::HandleECIESx25519GarlicClove`) accepts destination,
+  local and tunnel delivery only — it logged `Unexpected delivery type` and
+  discarded the clove, so the STB never reached the build machinery and no
+  reply could ever return. The clove is now LOCAL-delivered (`payload[0] = 0`,
+  as i2pd's own `WrapECIESX25519MessageForRouter` writes it), while the router
+  hash still names the envelope recipient and the dial target (#S06CRGS).
+
 - A tunnel pool whose inbound builds kept timing out starved the outbound arm
   forever: the outbound tick fell back to building another inbound reply path,
   so no outbound STB was ever sent and no outbound build outcome was recorded.

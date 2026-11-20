@@ -27,6 +27,7 @@
     inbound_data_delivery/1,
     rgarlic_reply_activation/1,
     direct_reply_activation/1,
+    build_cloves_use_local_delivery/1,
     tg_gateway_injection/1,
     garlic_db_store_router_dispatch/1,
     garlic_db_store_lease_dispatch/1,
@@ -88,6 +89,7 @@ all() ->
         inbound_data_delivery,
         rgarlic_reply_activation,
         direct_reply_activation,
+        build_cloves_use_local_delivery,
         tg_gateway_injection,
         garlic_db_store_router_dispatch,
         garlic_db_store_lease_dispatch,
@@ -1034,6 +1036,51 @@ direct_reply_activation(_Config) ->
         stop_tunnel_srv(Pid)
     end.
 
+%%%%%%%%% Build clove delivery: LOCAL inside the router-directed envelope %%%%%%%%%
+
+%% The STB is sent to the first hop inside a Noise-N envelope that is already
+%% router-directed, so the clove *inside* it must be LOCAL-delivered. i2pd's
+%% ECIES clove handler (GarlicDestination::HandleECIESx25519GarlicClove)
+%% accepts destination, local and tunnel delivery only: a router-delivered
+%% clove lands in its `default:` branch as `Unexpected delivery type` and is
+%% discarded, so the STB never reaches the build machinery and no reply can
+%% ever return — every live build times out.
+%%
+%% The assertion runs on the decoded wire, not on the clove map as built:
+%% `i2p_garlic:decode_delivery/1` maps flag 0 to `local` and flag 64 to
+%% `{router, _}`. Reverting either direction to `{router, Hash}` therefore
+%% fails this case. Regression for S06CRGS.
+build_cloves_use_local_delivery(_Config) ->
+    [Local | Hops] = [make_router() || _ <- lists:seq(1, 4)],
+    lists:foreach(fun(R) -> store_netdb(maps:get(ri, R)) end, [Local | Hops]),
+    register_mock_peer(self()),
+    {Pid, _Local} = start_tunnel_srv(Local),
+    try
+        RoutersByHash = maps:from_list([{maps:get(hash, R), R} || R <- Hops]),
+
+        %% Inbound build: the clove rides the IBGW's router-directed envelope.
+        ok = i2p_tunnel_srv:build_inbound(),
+        {IbgwHash, InGarlic} = await_build_garlic(),
+        InClove = build_clove_from_garlic(InGarlic, maps:get(IbgwHash, RoutersByHash)),
+        ?assertEqual(local, maps:get(delivery, InClove)),
+        ?assertEqual(25, maps:get(type, InClove)),
+
+        %% Outbound build: with no reply path and a timeout streak at the
+        %% direct-reply threshold (ZA4KMKD's fallback), the OBEP names our own
+        %% router with tunnel ID 0 — and the clove delivery is LOCAL regardless.
+        ok = inject_build_backoff(client, backoff_entry(3)),
+        ok = i2p_tunnel_srv:build_outbound(),
+        {ObgwHash, OutGarlic} = await_build_garlic(),
+        OutClove = build_clove_from_garlic(OutGarlic, maps:get(ObgwHash, RoutersByHash)),
+        ?assertEqual(local, maps:get(delivery, OutClove)),
+        ?assertEqual(25, maps:get(type, OutClove)),
+
+        ?assert(is_process_alive(whereis(i2p_tunnel_srv)))
+    after
+        unregister_peer(),
+        stop_tunnel_srv(Pid)
+    end.
+
 %%%%%%%%% TunnelGateway: transit entry with the inbound-gateway flag %%%%%%%%%
 
 %% TG injection targets our inbound-gateway transit slot: the entry was
@@ -1208,6 +1255,18 @@ stb_from_garlic(GarlicMsg, Router) ->
     [Clove] = i2p_garlic:extract_cloves(Blocks),
     {ok, #{records := Records}} = i2p_i2np:decode_short_tunnel_build(maps:get(data, Clove)),
     {maps:get(msg_id, Clove), Records}.
+
+%% build_clove_from_garlic/2 — open a router-directed Noise-N garlic under
+%% the addressed hop's static key and return its single clove as decoded from
+%% the wire, so a test can assert the delivery instruction the recipient's
+%% ECIES handler would actually act on (flag 0 → `local`, flag 64 →
+%% `{router, _}`).
+build_clove_from_garlic(GarlicMsg, Router) ->
+    {ok, #{data := Encrypted}} =
+        i2p_i2np:decode_garlic(maps:get(body, GarlicMsg)),
+    {ok, Blocks} = i2p_garlic:unwrap_router(Encrypted, maps:get(static_priv, Router)),
+    [Clove] = i2p_garlic:extract_cloves(Blocks),
+    Clove.
 
 %% forward_stb/4 — walk a build STB through its hops. Each participant
 %% processes the records under its static key, seals its own reply slot (ret

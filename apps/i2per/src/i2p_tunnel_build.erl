@@ -15,6 +15,28 @@ the tunnel. Outbound replies normally ride one of our inbound tunnels. When
 that reply path keeps timing out, a bounded fallback sends the OTBRM straight
 to our router instead, so outbound builds still make progress.
 
+## The build clove is LOCAL-delivered
+
+Both directions send the STB as one clove inside a router-directed
+ECIES/Noise-N envelope addressed to the first hop — the IBGW for an inbound
+build, the OBGW for an outbound one. The clove *inside* that envelope is
+`local`, not `{router, Hash}`:
+
+- The envelope already names the recipient router, so `local` means "process
+  this here" — exactly what i2pd's `WrapECIESX25519MessageForRouter` writes
+  (`payload[0] = 0`) for the same case.
+- i2pd's ECIES handler,
+  `GarlicDestination::HandleECIESx25519GarlicClove`, accepts destination,
+  local and tunnel delivery only. A router-delivered clove
+  (`(flag >> 5) & 3 == 2`) falls into its `default:` branch, is logged as
+  `Unexpected delivery type`, and is discarded — the STB would never reach
+  the build machinery, so no reply could ever return and every live build
+  would time out.
+
+The router hash is therefore used only where the *envelope* or the dial needs
+it: `f:i2p_garlic:wrap_router/2` for the Noise-N session and
+`f:i2p_peer:send_when_ready/2` for the send.
+
 ## Usage
 
 These functions are called by the `m:i2p_tunnel_srv` GenServer and its
@@ -131,6 +153,9 @@ progress is not starved when inbound builds keep failing. Hops are selected
 from the closest NetDb routers.
 `m:i2p_peer_rep` marks unreliable peers as skipped whenever enough reliable
 candidates remain.
+
+The STB clove is LOCAL-delivered inside the OBGW's router-directed ECIES
+envelope; see the module doc for why i2pd discards a router-delivered clove.
 """.
 -spec do_build_outbound(i2p_tunnel_srv:tunnel_srv_state(), pos_integer(), pool()) ->
     i2p_tunnel_srv:tunnel_srv_state().
@@ -191,6 +216,9 @@ matching pending map and activating in `inbound` / `exploratory_in` on
 success. Hops are selected from the closest NetDb routers.
 `m:i2p_peer_rep` marks unreliable peers as skipped whenever enough reliable
 candidates remain.
+
+The STB clove is LOCAL-delivered inside the IBGW's router-directed ECIES
+envelope; see the module doc for why i2pd discards a router-delivered clove.
 """.
 -spec do_build_inbound(i2p_tunnel_srv:tunnel_srv_state(), pos_integer(), pool()) ->
     i2p_tunnel_srv:tunnel_srv_state().
@@ -237,7 +265,12 @@ do_build_inbound(
                         has_router => i2p_netdb_srv:has_router(IbgwHash)
                     }),
                     GarlicClove = #{
-                        delivery => {router, IbgwHash},
+                        %% LOCAL, not {router, IbgwHash}: the Noise-N envelope
+                        %% is already router-directed, and i2pd's ECIES clove
+                        %% handler discards router-delivered cloves (see the
+                        %% module doc) — the STB would never reach its build
+                        %% machinery and no reply could ever return.
+                        delivery => local,
                         type => 25,
                         msg_id => MsgID,
                         expiration => erlang:system_time(millisecond) div 1000 + 60,
@@ -574,7 +607,10 @@ do_build_outbound(SelectedHashes, Base, {ReplyHash, ReplyTunID}, State, Len, Poo
             STBMsg = i2p_i2np:short_tunnel_build(EncRecords),
             #{hop_pub := FirstPub, id_hash := FirstHash} = hd(HopDescs),
             GarlicClove = #{
-                delivery => {router, FirstHash},
+                %% LOCAL, not {router, FirstHash}: see the inbound build's
+                %% clove — i2pd's ECIES handler drops router-delivered cloves,
+                %% so the STB would never reach the OBEP's build machinery.
+                delivery => local,
                 type => 25,
                 msg_id => MsgID,
                 expiration => erlang:system_time(millisecond) div 1000 + 60,
@@ -711,7 +747,8 @@ finish_build(Build, Records, State) ->
 %% same direction as the records' next pointers (toward us), so:
 %%   hop 0 (IBGW):  gateway flag set, next = hop 1
 %%   middle hops:   next = following hop
-%%   last hop:      next = us (the creator), tunnel ID 0 like java's inbound
+%%   last hop:      next = us (the creator) at our own receive ID `Base + Len`
+%%                  — nonzero, as the spec requires (not tunnel ID 0)
 %%   fake slot:     addressed to us by hash prefix only; contents arbitrary
 -spec build_inbound_plaintext_records(
     [0..16#FFFFFFFF], [i2p_crypto:hash()], i2p_crypto:hash(), pos_integer(), binary()
