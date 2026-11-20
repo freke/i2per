@@ -441,8 +441,11 @@ ntcp2_sup_children(_LocalSeeds) ->
 ssu2_sup_children(_LocalSeeds = {ok, Local, _Seeds, listen}) ->
     case i2p_identity:ssu2_available() of
         true ->
-            {ok, #{host := _PublishedHost, port := Port}} =
-                i2p_router_info:ssu2_address_options(maps:get(ri, Local)),
+            Port =
+                case i2p_router_info:ssu2_address_options(maps:get(ri, Local)) of
+                    {ok, #{port := P}} when is_integer(P), P >= 1, P =< 65535 -> P;
+                    _ -> i2p_identity:ssu2_port(maps:get(port, Local, 0))
+                end,
             %% Bind the UDP listener on `listen_host` (defaulting to all
             %% interfaces) rather than on the published address, so a router
             %% that publishes a loopback or NATed address can still receive on

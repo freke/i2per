@@ -434,6 +434,13 @@ with_published_endpoint(Host, Port) ->
     ),
     State#{local := Local#{ssu2_addr => SSU2}}.
 
+with_nonpublished_boot_endpoint(State) ->
+    Local = maps:get(local, State),
+    SSU2 = i2p_router_info:ssu2_introducer_address(
+        <<"192.168.11.23">>, maps:get(static_pub, Local), maps:get(intro_key, Local), []
+    ),
+    State#{local := Local#{ssu2_addr => SSU2, ssu2_family_host => <<"192.168.11.23">>}}.
+
 host_of(Addr) ->
     maps:get(<<"host">>, maps:get(options, Addr)).
 
@@ -459,6 +466,20 @@ capture_cast(Fun) ->
         Pid ->
             {already_running, Pid}
     end.
+
+apply_external_address_promotes_a_nonpublished_boot_address_test() ->
+    with_peer_env(
+        [{live_network, false}, {transports, [ntcp2, ssu2]}, {ssu2, enable_udp}],
+        fun() ->
+            State = with_nonpublished_boot_endpoint(base_state()),
+            {noreply, State1} = i2p_peer:handle_cast(
+                {apply_external_address, <<203, 0, 113, 7>>, 40000}, State
+            ),
+            #{ssu2_addr := SSU2} = maps:get(local, State1),
+            ?assertEqual(<<"203.0.113.7">>, host_of(SSU2)),
+            ?assertEqual(<<"40000">>, port_of(SSU2))
+        end
+    ).
 
 base_state() ->
     Local = local(),

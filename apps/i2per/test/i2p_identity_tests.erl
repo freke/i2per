@@ -144,7 +144,13 @@ pick(Other) ->
 with_env(Pairs, Fun) ->
     Saved = [{Key, application:get_env(i2per, Key)} || {Key, _} <- Pairs],
     try
-        lists:foreach(fun({Key, Value}) -> ok = application:set_env(i2per, Key, Value) end, Pairs),
+        lists:foreach(
+            fun
+                ({Key, undefined}) -> application:unset_env(i2per, Key);
+                ({Key, Value}) -> ok = application:set_env(i2per, Key, Value)
+            end,
+            Pairs
+        ),
         Fun()
     after
         lists:foreach(fun restore/1, Saved)
@@ -154,3 +160,155 @@ restore({Key, undefined}) ->
     application:unset_env(i2per, Key);
 restore({Key, {ok, Value}}) ->
     application:set_env(i2per, Key, Value).
+
+%%%%%%%%% SSU2 published vs non-published address form %%%%%%%%%
+
+boot_private_host_publishes_nonpublished_ssu2_test() ->
+    with_env(
+        [{transports, [ntcp2, ssu2]}, {ssu2, enable_udp}, {published_host, undefined}],
+        fun() ->
+            Id = new_identity_file(),
+            Local = i2p_identity:build_local(
+                Id, <<"192.168.11.23">>, 39443, maps:get(sign_seed, Id)
+            ),
+            RI = maps:get(ri, Local),
+            SSU2s = [
+                A
+             || A <- i2p_router_info:addresses(RI), maps:get(transport, A) =:= <<"SSU2">>
+            ],
+            ?assertMatch([_], SSU2s),
+            [Addr] = SSU2s,
+            ?assertEqual(14, maps:get(cost, Addr)),
+            Opts = maps:get(options, Addr),
+            ?assertEqual(undefined, maps:get(<<"host">>, Opts, undefined)),
+            ?assertEqual(undefined, maps:get(<<"port">>, Opts, undefined)),
+            LocalAddr = maps:get(ssu2_addr, Local),
+            LocalOpts = maps:get(options, LocalAddr),
+            ?assertEqual(undefined, maps:get(<<"host">>, LocalOpts, undefined)),
+            ?assertEqual(undefined, maps:get(<<"port">>, LocalOpts, undefined))
+        end
+    ).
+
+pinned_private_published_host_publishes_host_and_port_test() ->
+    with_env(
+        [
+            {transports, [ntcp2, ssu2]},
+            {ssu2, enable_udp},
+            {published_host, <<"192.168.11.23">>},
+            {allow_private_host, true}
+        ],
+        fun() ->
+            Id = new_identity_file(),
+            Local = i2p_identity:build_local(
+                Id, <<"192.168.11.23">>, 39443, maps:get(sign_seed, Id)
+            ),
+            RI = maps:get(ri, Local),
+            [Addr] = [
+                A
+             || A <- i2p_router_info:addresses(RI), maps:get(transport, A) =:= <<"SSU2">>
+            ],
+            Opts = maps:get(options, Addr),
+            ?assertEqual(<<"192.168.11.23">>, maps:get(<<"host">>, Opts)),
+            ?assertEqual(<<"39443">>, maps:get(<<"port">>, Opts))
+        end
+    ).
+
+public_bind_host_publishes_host_and_port_test() ->
+    with_env(
+        [{transports, [ntcp2, ssu2]}, {ssu2, enable_udp}, {published_host, undefined}],
+        fun() ->
+            Id = new_identity_file(),
+            Local = i2p_identity:build_local(Id, <<"203.0.113.7">>, 39443, maps:get(sign_seed, Id)),
+            RI = maps:get(ri, Local),
+            [Addr] = [
+                A
+             || A <- i2p_router_info:addresses(RI), maps:get(transport, A) =:= <<"SSU2">>
+            ],
+            Opts = maps:get(options, Addr),
+            ?assertEqual(<<"203.0.113.7">>, maps:get(<<"host">>, Opts)),
+            ?assertEqual(<<"39443">>, maps:get(<<"port">>, Opts))
+        end
+    ).
+
+promotion_from_nonpublished_boot_address_test() ->
+    with_env(
+        [{transports, [ntcp2, ssu2]}, {ssu2, enable_udp}, {published_host, undefined}],
+        fun() ->
+            Id = new_identity_file(),
+            Local = i2p_identity:build_local(
+                Id, <<"192.168.11.23">>, 39443, maps:get(sign_seed, Id)
+            ),
+            Promoted = i2p_identity:rebuild_with_published_address(Local, <<"203.0.113.7">>, 40000),
+            RI = maps:get(ri, Promoted),
+            [Addr] = [
+                A
+             || A <- i2p_router_info:addresses(RI), maps:get(transport, A) =:= <<"SSU2">>
+            ],
+            Opts = maps:get(options, Addr),
+            ?assertEqual(<<"203.0.113.7">>, maps:get(<<"host">>, Opts)),
+            ?assertEqual(<<"40000">>, maps:get(<<"port">>, Opts)),
+            ?assertEqual(
+                <<"203.0.113.7">>,
+                maps:get(<<"host">>, maps:get(options, maps:get(ssu2_addr, Promoted)))
+            ),
+            ?assertEqual(
+                <<"40000">>, maps:get(<<"port">>, maps:get(options, maps:get(ssu2_addr, Promoted)))
+            ),
+            %% a later host-only discovery keeps the discovered port
+            Updated = i2p_identity:rebuild_with_published_address(
+                Promoted, <<"203.0.113.8">>, undefined
+            ),
+            [Addr2] = [
+                A
+             || A <- i2p_router_info:addresses(maps:get(ri, Updated)),
+                maps:get(transport, A) =:= <<"SSU2">>
+            ],
+            Opts2 = maps:get(options, Addr2),
+            ?assertEqual(<<"203.0.113.8">>, maps:get(<<"host">>, Opts2)),
+            ?assertEqual(<<"40000">>, maps:get(<<"port">>, Opts2))
+        end
+    ).
+
+set_ssu2_introducers_toggles_address_form_test() ->
+    with_env(
+        [{transports, [ntcp2, ssu2]}, {ssu2, enable_udp}, {published_host, undefined}],
+        fun() ->
+            Id = new_identity_file(),
+            Local = i2p_identity:build_local(
+                Id, <<"192.168.11.23">>, 39443, maps:get(sign_seed, Id)
+            ),
+            Stored = maps:get(ssu2_addr, Local),
+            Intro = [#{hash => crypto:strong_rand_bytes(32), tag => 1}],
+            Swapped = i2p_identity:set_ssu2_introducers(Local, Intro),
+            RI = maps:get(ri, Swapped),
+            [Addr] = [
+                A
+             || A <- i2p_router_info:addresses(RI), maps:get(transport, A) =:= <<"SSU2">>
+            ],
+            ?assertEqual(14, maps:get(cost, Addr)),
+            Opts = maps:get(options, Addr),
+            ?assertEqual(undefined, maps:get(<<"host">>, Opts, undefined)),
+            ?assertEqual(undefined, maps:get(<<"port">>, Opts, undefined)),
+            ?assert(maps:is_key(<<"ih0">>, Opts)),
+            Restored = i2p_identity:set_ssu2_introducers(Swapped, []),
+            [RestoredAddr] = [
+                A
+             || A <- i2p_router_info:addresses(maps:get(ri, Restored)),
+                maps:get(transport, A) =:= <<"SSU2">>
+            ],
+            ?assertEqual(Stored, RestoredAddr)
+        end
+    ).
+
+new_identity_file() ->
+    {StaticPub, StaticPriv} = i2p_crypto:x25519_keygen(),
+    {SignPub, SignSeed} = i2p_crypto:ed25519_keygen(),
+    IV = crypto:strong_rand_bytes(16),
+    #{
+        static_priv => StaticPriv,
+        static_pub => StaticPub,
+        sign_pub => SignPub,
+        sign_seed => SignSeed,
+        iv => IV,
+        identity => i2p_keys:from_keys(StaticPub, SignPub)
+    }.

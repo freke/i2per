@@ -37,7 +37,15 @@ dial(_Peer, Opts) ->
         _:_ -> {error, not_available}
     end.
 
--doc "Build the published SSU2 RouterAddress if SSU2 is available.".
+-doc """
+Build the published SSU2 RouterAddress if SSU2 is available.
+
+When `ssu2_published` is `true` (the default for legacy callers) the address
+carries `host`/`port` and is directly dialable. When it is `false` the
+non-published introducer form is built instead: no `host`/`port` options, the
+non-published cost, and the caps family derived from `host` (which is never
+published as an option by `i2p_router_info:ssu2_introducer_address/4`).
+""".
 -spec published_address(map()) -> map() | none.
 published_address(Local) ->
     try
@@ -47,7 +55,14 @@ published_address(Local) ->
                 Port = maps:get(ssu2_port, Local, maps:get(port, Local)),
                 Pub = maps:get(static_pub, Local),
                 Intro = maps:get(intro_key, Local),
-                i2p_router_info:ssu2_address(Host, Port, Pub, Intro);
+                case maps:get(ssu2_published, Local, true) of
+                    true ->
+                        i2p_router_info:ssu2_address(Host, Port, Pub, Intro);
+                    false ->
+                        i2p_router_info:ssu2_introducer_address(
+                            Host, Pub, Intro, maps:get(ssu2_introducers, Local, [])
+                        )
+                end;
             false ->
                 none
         end

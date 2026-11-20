@@ -153,7 +153,10 @@ build_local(
         iv => IV,
         published => ntcp2_published(),
         ntcp2_published => ntcp2_published(),
-        intro_key => Intro
+        intro_key => Intro,
+        ssu2_published => public_endpoint_known(PublishedHost),
+        ssu2_introducers => [],
+        ssu2_family_host => PublishedHost
     },
     Addresses = i2p_transport:published_addresses(TransportLocal),
     %% `router.version` is the I2P API compatibility marker, not the i2per
@@ -177,7 +180,11 @@ build_local(
     case Ssu2Enabled of
         true ->
             SSU2 = i2p_transport:published_address(ssu2, TransportLocal),
-            Base#{intro_key => Intro, ssu2_addr => SSU2};
+            Base#{
+                intro_key => Intro,
+                ssu2_addr => SSU2,
+                ssu2_family_host => PublishedHost
+            };
         false ->
             Base
     end.
@@ -239,7 +246,8 @@ set_ssu2_introducers(Local = #{intro_key := Intro, static_pub := Pub}, Introduce
     Addresses = i2p_router_info:addresses(RI),
     Options = (i2p_router_info:options(RI))#{<<"caps">> => local_caps()},
     Published = maps:get(ssu2_addr, Local, undefined),
-    NewAddresses = swapped_addresses(Addresses, Published, Introducers, Pub, Intro),
+    FamilyHostOpt = maps:get(ssu2_family_host, Local, undefined),
+    NewAddresses = swapped_addresses(Addresses, Published, Introducers, Pub, Intro, FamilyHostOpt),
     NowMs = erlang:system_time(millisecond),
     Fresh = i2p_router_info:build(Identity, NowMs, NewAddresses, Options, Seed),
     Local#{ri => Fresh};
@@ -249,7 +257,7 @@ set_ssu2_introducers(Local, _Introducers) ->
 
 %% Replace the first SSU2-style address in the list (there is exactly one for
 %% a local router); keep every other address untouched.
-swapped_addresses(Addresses, Published, [], _Pub, _Intro) ->
+swapped_addresses(Addresses, Published, [], _Pub, _Intro, _FamilyHostOpt) ->
     %% Restore: put the published SSU2 address back in place of the current
     %% (possibly non-published) one. Without a stored published address the
     %% list is left as-is.
@@ -257,14 +265,19 @@ swapped_addresses(Addresses, Published, [], _Pub, _Intro) ->
         undefined -> Addresses;
         _ -> replace_first_ssu2(Addresses, Published)
     end;
-swapped_addresses(Addresses, Published, Introducers, Pub, Intro) ->
+swapped_addresses(Addresses, Published, Introducers, Pub, Intro, FamilyHostOpt) ->
     case first_ssu2(Addresses) of
         undefined ->
             Addresses;
         Current ->
+            FamilyHost =
+                case FamilyHostOpt of
+                    H when is_binary(H), H =/= <<>> -> H;
+                    _ -> family_host(Published, Current)
+                end,
             NewAddr =
                 i2p_router_info:ssu2_introducer_address(
-                    family_host(Published, Current), Pub, Intro, Introducers
+                    FamilyHost, Pub, Intro, Introducers
                 ),
             replace_first_ssu2(Addresses, NewAddr)
     end.
@@ -294,6 +307,25 @@ family_host(undefined, Current) ->
     maps:get(host, maps:get(options, Current), <<"0.0.0.0">>).
 
 %%%%%%%% %%% Internal %%%%%%%
+
+%% Whether a public endpoint is known for SSU2 publication. `true` when the
+%% operator pinned `published_host` to a non-empty binary (authoritative, even
+%% when that host is private under `allow_private_host`). Otherwise the supplied
+%% host must parse as an IP literal that `i2p_addr_policy:public/1` accepts;
+%% a non-literal hostname or an unparseable value is not a known public
+%% endpoint.
+public_endpoint_known(Host) when is_binary(Host), Host =/= <<>> ->
+    case application:get_env(i2per, published_host) of
+        {ok, H} when is_binary(H), H =/= <<>> ->
+            true;
+        _ ->
+            case inet:parse_address(binary_to_list(Host)) of
+                {ok, Ip} -> i2p_addr_policy:public(Ip);
+                {error, _} -> false
+            end
+    end;
+public_endpoint_known(_) ->
+    false.
 
 %% Router-level `caps` value: bandwidth class + reachability + floodfill.
 %% `R` (reachable) only when NTCP2 is published and no measured peer test has
@@ -419,7 +451,10 @@ rebuild_with_published_address(Local, NewHost, NewSsu2Port) when
         iv => IV,
         published => ntcp2_published(),
         ntcp2_published => ntcp2_published(),
-        intro_key => Intro
+        intro_key => Intro,
+        ssu2_published => true,
+        ssu2_introducers => [],
+        ssu2_family_host => NewHost
     },
     Addresses = i2p_transport:published_addresses(TransportLocal),
     Opts = #{
@@ -439,7 +474,10 @@ rebuild_with_published_address(Local, NewHost, NewSsu2Port) when
             case SSU2 of
                 undefined -> maps:get(ssu2_addr, Local, undefined);
                 _ -> SSU2
-            end
+            end,
+        ssu2_published => true,
+        ssu2_introducers => [],
+        ssu2_family_host => NewHost
     }.
 
 %% The UDP port to publish: the caller's when it has one, otherwise the port

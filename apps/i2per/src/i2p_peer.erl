@@ -229,7 +229,16 @@ the Ed25519 seed used to re-sign RouterInfos.
     intro_key => binary(),
     %% The originally published SSU2 address, kept for restoring reachable
     %% publication after a firewalled (introducer) swap.
-    ssu2_addr => i2p_router_info:router_address()
+    ssu2_addr => i2p_router_info:router_address(),
+    %% Whether the SSU2 address is published in dialable form. Defaults to
+    %% `true` for legacy callers and rebuilt (discovered) addresses.
+    ssu2_published => boolean(),
+    %% Introducers used for the non-published SSU2 address form.
+    ssu2_introducers => [i2p_router_info:introducer()],
+    %% The host used only for the caps family of a non-published SSU2
+    %% address (the boot bind / published host). It is never published as an
+    %% option of that address; it selects `4` vs `6` in `caps`.
+    ssu2_family_host => binary()
 }.
 
 -doc """

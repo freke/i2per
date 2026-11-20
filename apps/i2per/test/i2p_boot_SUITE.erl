@@ -1,8 +1,9 @@
 %% Operator boot and listener integration tests. With `data_dir` configured,
 %% the app binds its NTCP2 listener, accepts an inbound session, learns the
 %% peer's RouterInfo, and announces the local RouterInfo. When `ssu2` serves UDP
-%% (`enable_udp` or `prefer_udp`), the boot also binds an SSU2 listener and
-%% advertises its address.
+%% (`enable_udp` or `prefer_udp`), the boot also binds an SSU2 listener. A boot
+%% with no known public endpoint advertises a non-published SSU2 address instead
+%% of its private LAN host.
 %%
 %% Each case owns its process, mailbox, application lifecycle, and listeners.
 %% Assertions use public wire and status behavior, with deadline-bounded waits
@@ -326,16 +327,14 @@ ssu2_boot_listener_binds_when_enabled(Config) ->
             end,
         ?assertEqual(timeout, Reply),
         ok = gen_udp:close(Sock),
-        %% The shipped RouterInfo advertises the SSU2 address: same host/port
-        %% as NTCP2 (SSU2 defaults to the configured transport port), carrying
-        %% the `B` peer-test capability.
+        %% The boot RouterInfo does not publish the private LAN host as a
+        %% dialable SSU2 endpoint (#ZTG38R0); the listener is bound to Port
+        %% regardless, which is what the UDP probe above proves.
         {ok, Id} = i2p_identity:ensure_identity(Dir),
-        Host = application:get_env(i2per, host, <<"127.0.0.1">>),
-        Local = i2p_identity:build_local(Id, Host, Port, maps:get(sign_seed, Id)),
-        {ok, SSU2Opts} = i2p_router_info:ssu2_address_options(maps:get(ri, Local)),
-        ?assertEqual(<<"127.0.0.1">>, maps:get(host, SSU2Opts)),
-        ?assertEqual(Port, maps:get(port, SSU2Opts)),
-        ?assertEqual(true, maps:get(peer_test, SSU2Opts))
+        Local = i2p_identity:build_local(
+            Id, <<"127.0.0.1">>, Port, maps:get(sign_seed, Id)
+        ),
+        assert_nonpublished_ssu2(Local)
     after
         application:stop(?APP),
         application:unset_env(?APP, data_dir),
@@ -383,13 +382,13 @@ ssu2_boot_listener_binds_under_enable_udp(Config) ->
         %% the OS. `refused` here would mean the listener is not up.
         ?assertEqual(timeout, Reply),
         ok = gen_udp:close(Sock),
-        %% And the address is advertised, which is the other half of serving: a
-        %% bound listener nothing publishes is not reachable by anyone.
+        %% The RouterInfo stays honest about reachability: with no known public
+        %% endpoint the private host is not advertised as a dialable SSU2 port.
         {ok, Id} = i2p_identity:ensure_identity(Dir),
-        Host = application:get_env(i2per, host, <<"127.0.0.1">>),
-        Local = i2p_identity:build_local(Id, Host, Port, maps:get(sign_seed, Id)),
-        {ok, SSU2Opts} = i2p_router_info:ssu2_address_options(maps:get(ri, Local)),
-        ?assertEqual(Port, maps:get(port, SSU2Opts))
+        Local = i2p_identity:build_local(
+            Id, <<"127.0.0.1">>, Port, maps:get(sign_seed, Id)
+        ),
+        assert_nonpublished_ssu2(Local)
     after
         application:stop(?APP),
         application:unset_env(?APP, data_dir),
@@ -401,7 +400,7 @@ ssu2_boot_listener_binds_under_enable_udp(Config) ->
 
 %% --------------------------------------------------------------------------
 %% Inbound session over SSU2: the peer-owned boot SSU2
-%% listener accepts an external Alice router dialing the published SSU2 port.
+%% listener accepts an external Alice router dialing the configured SSU2 port.
 %% Bob's peer manager registers the inbound session (`handle_inbound_ready`),
 %% learns the dialer into the NetDb, and announces our own RouterInfo back as
 %% the first data-phase store. SSU2 mirror of `inbound_session_round_trips/1`.
@@ -422,9 +421,15 @@ ssu2_inbound_session_round_trips(Config) ->
         Local = i2p_identity:build_local(Id, <<"127.0.0.1">>, Port, maps:get(sign_seed, Id)),
         OurHash = i2p_router_info:hash(maps:get(ri, Local)),
         {ok, _} = application:ensure_all_started(?APP),
-        %% The peer-owned boot listener is bound to the published SSU2 port.
-        {ok, SSU2Opts} = i2p_router_info:ssu2_address_options(maps:get(ri, Local)),
-        ?assertEqual(Port, maps:get(port, SSU2Opts)),
+        %% The boot RouterInfo is non-published, but the listener still binds
+        %% the configured SSU2 port; dial it with the local key material.
+        assert_nonpublished_ssu2(Local),
+        Ssu2Opts = #{
+            host => <<"127.0.0.1">>,
+            port => i2p_identity:ssu2_port(Port),
+            static_key => maps:get(static_pub, Local),
+            intro_key => maps:get(intro_key, Local)
+        },
         %% Dial our own boot SSU2 listener as an external Alice router.
         Alice = ssu2_alice_local(),
         AliceHash = maps:get(hash, Alice),
@@ -432,7 +437,7 @@ ssu2_inbound_session_round_trips(Config) ->
             i2p_ssu2_listener:listen(<<"127.0.0.1">>, 0, maps:get(local, Alice), self()),
         RIBlock = i2p_router_info:to_binary(maps:get(ri, Alice)),
         {ok, APid, _Keys} =
-            i2p_ssu2_conn:connect(maps:get(local, Alice), SSU2Opts, RIBlock, AliceListener),
+            i2p_ssu2_conn:connect(maps:get(local, Alice), Ssu2Opts, RIBlock, AliceListener),
         %% Bob's (our own) RouterInfo is announced back as the first data-phase
         %% store over the SSU2 lane.
         ?assertEqual(OurHash, recv_ssu2_store(APid)),
@@ -942,6 +947,20 @@ smoke_report_carries_four_observables(Config) ->
         application:unset_env(?APP, live_network),
         application:unset_env(?APP, floodfill_discovery_delay_ms)
     end.
+
+%% A private boot host is not a dialable SSU2 endpoint until a public endpoint
+%% is known: the address stays non-published, with no host or port options.
+assert_nonpublished_ssu2(Local) ->
+    [Addr] = [
+        A
+     || A <- i2p_router_info:addresses(maps:get(ri, Local)),
+        maps:get(transport, A) =:= <<"SSU2">>
+    ],
+    ?assertEqual(14, maps:get(cost, Addr)),
+    Opts = maps:get(options, Addr),
+    ?assertEqual(undefined, maps:get(<<"host">>, Opts, undefined)),
+    ?assertEqual(undefined, maps:get(<<"port">>, Opts, undefined)),
+    ok.
 
 %% A RouterInfo announcing an out-of-reach port: a valid seed we never dial.
 dummy_seed() ->
