@@ -22,6 +22,16 @@ the discovered external IP remains visible in `status/0` for diagnosis. When no
 gateway responds, or description/mapping/external-IP steps fail, the failure is
 recorded in `status/0` (`last_error`) and surfaced via counters and events.
 
+Discovery queries several SSDP service types (InternetGatewayDevice v1/v2,
+`upnp:rootdevice`, `ssdp:all`) because many gateways answer only one of them,
+and every responding gateway's location is tried in turn until one yields a
+usable WAN connection service. A router on a network with no UPnP-capable
+gateway (or with SSDP blocked) therefore reports `last_error = no_gateway`;
+in that case reachability must be established manually by setting
+`published_host` to the router's public address (or, on a LAN, a published
+private address with `allow_private_host = true`), which always takes
+precedence over any discovered address.
+
 Bounded and off by default, like transit and floodfill: a router must be able
 to run with no UPnP traffic at all, and the switch is hot. Instrumentation
 lands with the behaviour: mapping discovered, renewed, lost, refused.
@@ -37,6 +47,7 @@ Config: app env `i2per` -> `upnp` (boolean, default false), `upnp_name`
 -export([start_link/0, stop/0, enabled/0, status/0, external_ip/0]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 -export([parse_locations/1, parse_external_ip/1, do_mapping/1, fetch_and_map/1]).
+-export([ssdp_service_types/0, ssdp_search/0, ssdp_search/1, ssdp_searches/0]).
 
 -define(SSDP_ADDR, {239, 255, 255, 250}).
 -define(SSDP_PORT, 1900).
@@ -136,8 +147,9 @@ handle_cast(_Msg, St) ->
 -spec handle_info(term(), #state{}) -> {noreply, #state{}}.
 handle_info({udp, _Sock, _IP, _Port, Bin}, St) ->
     Locs = parse_locations(Bin),
-    St2 = St#state{locations = St#state.locations ++ Locs},
-    {noreply, St2};
+    %% Deduplicate while preserving the order in which gateways answered.
+    Merged = St#state.locations ++ [L || L <- Locs, not lists:member(L, St#state.locations)],
+    {noreply, St#state{locations = Merged}};
 handle_info(discover_timeout, St) ->
     _ =
         case St#state.socket of
@@ -150,14 +162,18 @@ handle_info(discover_timeout, St) ->
             [] ->
                 catch i2p_counters:add(upnp_mapping_lost, 1),
                 catch i2p_events:notify({upnp_mapping_lost, no_gateway}),
-                logger:warning("UPnP discovery found no gateway (SSDP timeout)", #{}),
+                logger:warning(
+                    "UPnP discovery found no gateway (SSDP timeout) after querying ~p service types",
+                    [length(ssdp_service_types())]
+                ),
                 St2#state{
                     discovered = false,
                     control_url = undefined,
                     external_ip = undefined,
                     last_error = no_gateway
                 };
-            _ ->
+            Locs ->
+                logger:info("UPnP discovery found ~p gateway location(s)", [length(Locs)]),
                 fetch_and_map(St2)
         end,
     TRef = erlang:send_after(?RENEW_INTERVAL_MS, self(), renew),
@@ -231,8 +247,9 @@ configured_ports() ->
 discover(St) ->
     case gen_udp:open(0, [binary, {active, true}]) of
         {ok, Sock} ->
-            Msg = ssdp_search(),
-            _ = gen_udp:send(Sock, ?SSDP_ADDR, ?SSDP_PORT, Msg),
+            %% Query several service types: many gateways answer only one of
+            %% them, so a single M-SEARCH would miss them (C2XSEV1).
+            _ = [gen_udp:send(Sock, ?SSDP_ADDR, ?SSDP_PORT, Msg) || Msg <- ssdp_searches()],
             erlang:send_after(?DISCOVER_TIMEOUT_MS, self(), discover_timeout),
             St#state{socket = Sock, last_error = undefined};
         {error, Reason} ->
@@ -242,15 +259,32 @@ discover(St) ->
             St#state{timer = TRef, last_error = {discover_socket, Reason}}
     end.
 
+ssdp_service_types() ->
+    [
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+        "upnp:rootdevice",
+        "ssdp:all"
+    ].
+
 ssdp_search() ->
+    ssdp_search("urn:schemas-upnp-org:device:InternetGatewayDevice:1").
+
+-spec ssdp_search(string()) -> binary().
+ssdp_search(St) when is_list(St) ->
     iolist_to_binary([
         "M-SEARCH * HTTP/1.1\r\n",
         "HOST: 239.255.255.250:1900\r\n",
         "MAN: \"ssdp:discover\"\r\n",
         "MX: 3\r\n",
-        "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n",
+        "ST: ",
+        St,
+        "\r\n",
         "\r\n"
     ]).
+
+ssdp_searches() ->
+    [ssdp_search(St) || St <- ssdp_service_types()].
 
 -doc "Extract Location header values from an SSDP/HTTP response. Field names are case-insensitive.".
 -spec parse_locations(binary()) -> [binary()].
@@ -265,29 +299,36 @@ parse_locations(Bin) ->
     end.
 
 fetch_and_map(St) ->
-    Locs = St#state.locations,
-    case Locs of
-        [] ->
-            St;
-        [Loc | _] ->
-            case fetch_description(Loc) of
-                {ok, ControlUrl, SvcType} ->
-                    catch i2p_counters:add(upnp_mapping_discovered, 1),
-                    catch i2p_events:notify({upnp_mapping_discovered, Loc}),
-                    St2 = St#state{
-                        control_url = ControlUrl,
-                        service_type = SvcType,
-                        discovered = true,
-                        last_error = undefined
-                    },
-                    St3 = do_mapping(St2),
-                    discover_external_ip(St3);
-                {error, Reason} ->
-                    catch i2p_counters:add(upnp_mapping_refused, 1),
-                    catch i2p_events:notify({upnp_mapping_lost, Reason}),
-                    logger:warning("UPnP gateway description/mapping setup failed: ~p", [Reason]),
-                    St#state{discovered = false, last_error = {description, Reason}}
-            end
+    try_locations(St, St#state.locations).
+
+try_locations(St, []) ->
+    catch i2p_counters:add(upnp_mapping_refused, 1),
+    catch i2p_events:notify({upnp_mapping_lost, no_usable_gateway}),
+    logger:warning("UPnP: no usable gateway among ~p discovered location(s)", [
+        length(St#state.locations)
+    ]),
+    St#state{
+        discovered = false,
+        control_url = undefined,
+        external_ip = undefined,
+        last_error = no_usable_gateway
+    };
+try_locations(St, [Loc | Rest]) ->
+    case fetch_description(Loc) of
+        {ok, ControlUrl, SvcType} ->
+            catch i2p_counters:add(upnp_mapping_discovered, 1),
+            catch i2p_events:notify({upnp_mapping_discovered, Loc}),
+            St2 = St#state{
+                control_url = ControlUrl,
+                service_type = SvcType,
+                discovered = true,
+                last_error = undefined
+            },
+            St3 = do_mapping(St2),
+            discover_external_ip(St3);
+        {error, Reason} ->
+            logger:debug("UPnP gateway description fetch failed for ~s: ~p", [Loc, Reason]),
+            try_locations(St, Rest)
     end.
 
 fetch_description(Location) ->

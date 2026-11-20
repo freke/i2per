@@ -118,6 +118,25 @@ parse_external_ip_without_the_field_test() ->
         i2p_upnp_srv:parse_external_ip(<<"<s:Envelope><s:Body/></s:Envelope>">>)
     ).
 
+ssdp_service_types_nonempty_test() ->
+    Types = i2p_upnp_srv:ssdp_service_types(),
+    ?assert(is_list(Types)),
+    ?assert(length(Types) >= 2),
+    ?assert(lists:member("upnp:rootdevice", Types)),
+    ?assert(lists:member("ssdp:all", Types)).
+
+ssdp_search_contains_service_type_test() ->
+    Msg = i2p_upnp_srv:ssdp_search("upnp:rootdevice"),
+    ?assert(is_binary(Msg)),
+    ?assert(binary:match(Msg, <<"ST: upnp:rootdevice">>) =/= nomatch),
+    ?assert(binary:match(Msg, <<"M-SEARCH">>) =/= nomatch).
+
+ssdp_searches_are_binaries_test() ->
+    Msgs = i2p_upnp_srv:ssdp_searches(),
+    ?assert(is_list(Msgs)),
+    ?assert(length(Msgs) =:= length(i2p_upnp_srv:ssdp_service_types())),
+    ?assert(lists:all(fun is_binary/1, Msgs)).
+
 restore(undefined) ->
     application:unset_env(i2per, upnp);
 restore({ok, Value}) ->

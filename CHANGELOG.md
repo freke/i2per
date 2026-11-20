@@ -57,6 +57,13 @@ CI refuses a tag that disagrees.
   and a loopback-bound dial to a non-loopback peer falls back to NTCP2 at once
   with a `{local_address_unroutable, Host}` park reason (#G6VD536).
 
+- UPnP discovery queried only `InternetGatewayDevice:1`, so gateways that answer
+  only `InternetGatewayDevice:2`, `upnp:rootdevice` or `ssdp:all` were missed
+  and the router reported `no_gateway` even when a gateway was present; every
+  responding location is now tried in turn instead of only the first. Discovery
+  failures and the manual `published_host` fallback are documented in the
+  service moduledoc (#C2XSEV1).
+
 ## [0.10.0] — 2026-11-10
 
 **The hardening release.** 0.10.0 carries the 0.9.0 hardening programme —
