@@ -8,6 +8,8 @@ CI refuses a tag that disagrees.
 
 ### Added
 
+- A `published_private` smoke profile that publishes the (possibly private) host address with `ntcp2_published=true` and `allow_private_host=true`, mirroring i2pd's LAN behaviour, so an i2per router can receive tunnel build replies on a LAN/VPN instead of being introducer-only (#28JHW04). Selectable via `--profile published_private` in `scripts/live_smoke.escript`.
+
 - A completed SSU2 peer test discovers the router's external SSU2 endpoint from
   Charlie's message-7 Address block and republishes the RouterInfo over the
   observed host and port when neither UPnP nor a pinned `published_host` applies

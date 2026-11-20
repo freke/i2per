@@ -55,7 +55,7 @@ must actually be reachable for remote peers to appear.
     live => boolean(),
     host => binary(),
     reseed => term(),
-    profile => firewalled | reachable
+    profile => firewalled | reachable | published_private
 }.
 
 -doc """
@@ -95,9 +95,12 @@ boot(Opts) ->
     Live = maps:get(live, Opts, false),
     Profile = maps:get(profile, Opts, firewalled),
     Reachable = (Profile =:= reachable),
+    PublishedPrivate = (Profile =:= published_private),
     {ok, Id} = i2p_identity:ensure_identity(Dir),
     _ = application:load(i2per),
-    ok = application:set_env(i2per, ntcp2_published, (not Live) orelse Reachable),
+    ok = application:set_env(
+        i2per, ntcp2_published, (not Live) orelse Reachable orelse PublishedPrivate
+    ),
     Local = i2p_identity:build_local(Id, Host, Port, maps:get(sign_seed, Id)),
     Reseed =
         case Live of

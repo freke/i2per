@@ -99,7 +99,13 @@ live_gate(reachable, Rep) ->
                 [Reachability, Peers, Growth, Dialed, Tunnels, Transit]
             ),
             halt(1)
-    end.
+    end;
+
+live_gate(published_private, Rep) ->
+    %% Published-private profile: publishes a (possibly private) address like
+    %% i2pd on a LAN, so it is held to the reachable gate — reachability,
+    %% inbound sessions, tunnel builds, transit.
+    live_gate(reachable, Rep).
 
 parse([], Acc) ->
     Acc;
