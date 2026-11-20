@@ -607,10 +607,9 @@ file_decls() ->
 
 reseed_children() ->
     %% Live reseeding is opt-in. A normal local boot leaves it disabled unless
-    %% `live_network = true` or `reseed.enabled = true` is selected. The NetDb
-    %% threshold guard lives in the worker (`m:i2p_reseed_srv`), which checks
-    %% `i2p_netdb_srv:count()` at run time after all children are up — it
-    %% never re-reseeds a populated NetDb.
+    %% `live_network = true` or `reseed.enabled = true` is selected. The worker
+    %% runs a fresh pass at every boot (`m:i2p_reseed_srv`); the populated-NetDb
+    %% skip is gone (#BPAWEWC).
     case reseed_enabled() of
         true -> [reseed_child_spec(default_reseed_opts())];
         false -> []
