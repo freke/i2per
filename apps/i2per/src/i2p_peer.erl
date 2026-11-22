@@ -552,7 +552,9 @@ handle_cast({lookup, PeerHash, LookupType}, State) ->
             {ok, PeerState} = peer_state(PeerHash, State),
             ConnPid = maps:get(conn, PeerState),
             Transport = maps:get(transport, PeerState, ntcp2),
-            send_db_lookup(ConnPid, Transport, maps:get(our_hash, State), PeerHash, LookupType),
+            send_db_lookup(
+                ConnPid, Transport, maps:get(our_hash, State), PeerHash, LookupType, State
+            ),
             {noreply, State};
         _ ->
             State1 = enqueue_lookup(PeerHash, LookupType, State),
@@ -2444,7 +2446,7 @@ handle_db_lookup(ConnPid, Transport, Body, State) ->
                     tunnel_lookup_reply(Parsed, OurHash),
                     State;
                 undefined ->
-                    answer_over_conn(ConnPid, Transport, Parsed, State),
+                    answer_over_conn(ConnPid, Transport, Parsed),
                     State
             end;
         error ->
@@ -2452,16 +2454,79 @@ handle_db_lookup(ConnPid, Transport, Body, State) ->
             State
     end.
 
-answer_over_conn(ConnPid, Transport, #{key := Key, type := Type, excluded := Excluded}, State) ->
-    case lookup_reply(Type, Key, Excluded) of
-        {store_ri, RI} ->
-            send_store(ConnPid, Transport, Key, RI, 0, undefined);
-        {store_ls, LS} ->
-            send_ls_store(ConnPid, Transport, Key, LS);
-        {search, PeerHashes} ->
-            send_search_reply(ConnPid, Transport, Key, PeerHashes, State)
+answer_over_conn(ConnPid, Transport, Parsed) ->
+    #{key := Key, type := Type, excluded := Excluded} = Parsed,
+    StdMsg =
+        case lookup_reply(Type, Key, Excluded) of
+            {store_ri, RI} ->
+                i2p_i2np:db_store(
+                    Key,
+                    0,
+                    0,
+                    undefined,
+                    i2p_i2np:router_info_data(i2p_router_info:to_binary(RI))
+                );
+            {store_ls, LS} ->
+                ls_store_msg(LS, Key);
+            {search, PeerHashes} ->
+                i2p_i2np:db_search_reply(Key, PeerHashes, maps:get(from, Parsed))
+        end,
+    send_reply_msg(ConnPid, Transport, Parsed, StdMsg),
+    ok.
+
+%% `ls_store_msg/2` — the DatabaseStore message for a LeaseSet answer, the
+%% same payload `f:send_ls_store/4` writes, as data for `f:send_reply_msg/4`.
+-spec ls_store_msg(
+    {ls2, i2p_leaset:lease_set()}
+    | {ls1, i2p_leaset_v1:lease_set()}
+    | {ls5, binary()}
+    | {ls7, binary()},
+    i2p_crypto:hash()
+) ->
+    i2p_i2np:i2np_message().
+ls_store_msg({ls2, LS}, Key) ->
+    i2p_i2np:db_store(Key, i2p_leaset:store_type(), 0, undefined, i2p_leaset:to_binary(LS));
+ls_store_msg({ls1, LS}, Key) ->
+    i2p_i2np:db_store(
+        Key, i2p_leaset_v1:store_type(), 0, undefined, i2p_leaset_v1:to_binary(LS)
+    );
+ls_store_msg({ls5, Bin}, Key) ->
+    i2p_i2np:db_store(Key, 5, 0, undefined, Bin);
+ls_store_msg({ls7, Bin}, Key) ->
+    i2p_i2np:db_store(Key, 7, 0, undefined, Bin).
+
+%% Send a direct DatabaseLookup reply. When the request carried the ECIESFlag,
+%% the reply rides an Existing Session garlic message sealed with the
+%% requester's enclosed reply keys (0.9.46+); otherwise it is the raw message.
+-spec send_reply_msg(
+    pid(),
+    ntcp2 | ssu2,
+    i2p_i2np:db_lookup(),
+    i2p_i2np:i2np_message()
+) -> ok.
+send_reply_msg(ConnPid, Transport, Parsed, StdMsg) ->
+    case maps:get(ecies_reply, Parsed, undefined) of
+        undefined ->
+            send_i2np(ConnPid, Transport, StdMsg);
+        #{reply_key := ReplyKey, reply_tag := ReplyTag} ->
+            Clove = reply_clove(Parsed, StdMsg),
+            Garlic = i2p_garlic:wrap_existing_session([Clove], ReplyKey, ReplyTag),
+            send_i2np(ConnPid, Transport, Garlic)
     end,
     ok.
+
+%% The garlic clove wrapping a direct lookup reply for an ECIES request:
+%% addressed to the requester, carrying the DatabaseStore/DatabaseSearchReply
+%% as the clove data.
+-spec reply_clove(i2p_i2np:db_lookup(), i2p_i2np:i2np_message()) -> i2p_garlic:clove().
+reply_clove(Parsed, StdMsg) ->
+    #{
+        delivery => {router, maps:get(from, Parsed)},
+        type => maps:get(type, StdMsg),
+        msg_id => maps:get(msg_id, StdMsg),
+        expiration => maps:get(expiration, StdMsg),
+        data => maps:get(body, StdMsg)
+    }.
 
 %% lookup_reply/3 — what we would answer a DatabaseLookup with: a RouterInfo
 %% store, a LeaseSet store, or a search reply naming closer routers.
@@ -2591,7 +2656,7 @@ handle_db_search_reply(ConnPid, Transport, Body, State) ->
             FromHash = maps:get(our_hash, State),
             lists:foreach(
                 fun(PeerHash) ->
-                    send_db_lookup(ConnPid, Transport, FromHash, PeerHash, routerinfo)
+                    send_db_lookup(ConnPid, Transport, FromHash, PeerHash, routerinfo, State)
                 end,
                 PeerHashes
             ),
@@ -2600,15 +2665,63 @@ handle_db_search_reply(ConnPid, Transport, Body, State) ->
             State
     end.
 
-send_db_lookup(ConnPid, Transport, FromHash, Key, LookupType) ->
+-doc """
+Send one DatabaseLookup to a peer over its connection.
+
+When the target router's published `router.version` is 0.9.46 or newer, the
+lookup carries the ECIESFlag (0.9.46+) with freshly generated reply keys
+(`t:i2p_i2np:db_lookup_ecies/0`); otherwise the reply is left unencrypted, per
+the spec's "must only be set when sending to routers with version 0.9.46 or
+higher".
+""".
+-spec send_db_lookup(
+    pid(),
+    ntcp2 | ssu2,
+    i2p_crypto:hash(),
+    i2p_crypto:hash(),
+    i2p_i2np:lookup_type(),
+    term()
+) -> ok.
+send_db_lookup(ConnPid, Transport, FromHash, Key, LookupType, State) ->
     Flags = lookup_type_to_flag(LookupType),
     LookupKey =
         case LookupType of
             exploratory -> FromHash;
             _ -> Key
         end,
-    Msg = i2p_i2np:db_lookup(LookupKey, FromHash, Flags, []),
+    Msg =
+        case conn_peer_hash(ConnPid, State) of
+            {PeerHash, _} ->
+                case ecies_reply_keys(PeerHash) of
+                    undefined ->
+                        i2p_i2np:db_lookup(LookupKey, FromHash, Flags, []);
+                    EciesKeys ->
+                        i2p_i2np:db_lookup_ecies(LookupKey, FromHash, Flags, [], EciesKeys)
+                end;
+            not_found ->
+                i2p_i2np:db_lookup(LookupKey, FromHash, Flags, [])
+        end,
     send_i2np(ConnPid, Transport, Msg).
+
+%% `t:i2p_i2np:db_lookup_ecies/0` for lookups sent to a peer with router.version
+%% >= 0.9.46, else `undefined`. A fresh pair of ECIES reply keys per lookup
+%% when it is set.
+-spec ecies_reply_keys(i2p_crypto:hash()) -> i2p_i2np:db_lookup_ecies() | undefined.
+ecies_reply_keys(PeerHash) ->
+    case i2p_netdb_srv:find(PeerHash) of
+        {ok, RI} ->
+            case i2p_netdb:version_number(RI) >= 16#946 of
+                true ->
+                    #{
+                        reply_key => crypto:strong_rand_bytes(32),
+                        reply_tag => crypto:strong_rand_bytes(8)
+                    };
+                false ->
+                    undefined
+            end;
+        not_found ->
+            undefined
+    end.
 
 lookup_type_to_flag(any) -> i2p_i2np:lookup_type_any();
 lookup_type_to_flag(leaseset) -> i2p_i2np:lookup_type_leaseset();
@@ -2684,29 +2797,6 @@ sender_hash(ConnPid, State) ->
         {Hash, _} -> Hash;
         not_found -> maps:get(our_hash, State)
     end.
-
-send_ls_store(ConnPid, Transport, Key, {ls2, LS}) ->
-    Data = i2p_leaset:to_binary(LS),
-    send_i2np(
-        ConnPid, Transport, i2p_i2np:db_store(Key, i2p_leaset:store_type(), 0, undefined, Data)
-    );
-send_ls_store(ConnPid, Transport, Key, {ls1, LS}) ->
-    Data = i2p_leaset_v1:to_binary(LS),
-    send_i2np(
-        ConnPid, Transport, i2p_i2np:db_store(Key, i2p_leaset_v1:store_type(), 0, undefined, Data)
-    );
-send_ls_store(ConnPid, Transport, Key, {ls5, Bin}) ->
-    send_i2np(
-        ConnPid, Transport, i2p_i2np:db_store(Key, 5, 0, undefined, Bin)
-    );
-send_ls_store(ConnPid, Transport, Key, {ls7, Bin}) ->
-    send_i2np(
-        ConnPid, Transport, i2p_i2np:db_store(Key, 7, 0, undefined, Bin)
-    ).
-
-send_search_reply(ConnPid, Transport, Key, PeerHashes, State) ->
-    Msg = i2p_i2np:db_search_reply(Key, PeerHashes, maps:get(our_hash, State)),
-    send_i2np(ConnPid, Transport, Msg).
 
 %% The two announcement modes: `plain` is the token-free self-announce sent to
 %% every peer we connect to; `floodfill` asks the floodfill for a
@@ -3061,7 +3151,7 @@ send_pending(ConnPid, Transport, PeerHash, State) ->
             FromHash = maps:get(our_hash, State),
             lists:foreach(
                 fun(LookupType) ->
-                    send_db_lookup(ConnPid, Transport, FromHash, PeerHash, LookupType)
+                    send_db_lookup(ConnPid, Transport, FromHash, PeerHash, LookupType, State)
                 end,
                 LookupTypes
             ),

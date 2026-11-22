@@ -343,12 +343,13 @@ shell:
 # Run i2per on the live network with the status UI enabled.
 #
 # The shipped `config/sys.config` is opt-in and offline, so this recipe boots a
-# generated copy instead: `scripts/make-run-config.escript` sets
-# `live_network = true`, `seeds = []`, `reseed = #{enabled => true}`,
-# `ssu2 = prefer_udp` (so both the NTCP2 TCP listener and the SSU2 UDP
-# listener bind) and a tunnel-pool target, and carries every other key over
-# unchanged. Cowboy serves the built Svelte app, so there is no dev server to
-# start; open the address the recipe prints.
+# generated copy instead: `scripts/make-run-config.escript` sets the dev
+# profile — `live_network = true`, `seeds = []` + reseed, `ssu2 = prefer_udp`
+# (the NTCP2 TCP listener and the SSU2 UDP listener both bind), `host` and
+# `listen_host = 0.0.0.0`, `ntcp2_published = true`, `upnp = true`, no
+# `published_host` pin, and a tunnel-pool target. Cowboy serves the built
+# Svelte app, so there is no dev server to start; open the address the recipe
+# prints.
 run:
     #!/usr/bin/env bash
     set -euo pipefail

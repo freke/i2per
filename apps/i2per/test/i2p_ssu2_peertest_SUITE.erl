@@ -25,7 +25,10 @@
     charlie_dial_failure_returns_error/1,
     auto_select_dial_failure_rejects_alice/1,
     auto_select_excludes_alice_herself/1,
-    auto_select_sends_alice_ri_before_msg2/1
+    auto_select_sends_alice_ri_before_msg2/1,
+    msg4_timeout_rearms_then_expires/1,
+    msg4_timeout_seen5_judges_reachable/1,
+    msg4_timeout_delayed_msg4_delivered/1
 ]).
 
 -define(APP, i2per).
@@ -48,7 +51,10 @@ all() ->
         charlie_dial_failure_returns_error,
         auto_select_dial_failure_rejects_alice,
         auto_select_excludes_alice_herself,
-        auto_select_sends_alice_ri_before_msg2
+        auto_select_sends_alice_ri_before_msg2,
+        msg4_timeout_rearms_then_expires,
+        msg4_timeout_seen5_judges_reachable,
+        msg4_timeout_delayed_msg4_delivered
     ].
 
 %% ---------------------------------------------------------------------------
@@ -865,6 +871,305 @@ observe_for_result(Timeout, ExpectedIp, ExpectedPort) ->
             M = process_info(self(), messages),
             erlang:error({no_peertest_ok_result, M})
     end.
+
+%% A congestion-delayed message 4 must not produce `no_charlie_report` before
+%% the total peer-test budget expires. While message 1 is still queued locally,
+%% the msg4 timeout re-arms; once the budget is exhausted with no Charlie
+%% evidence, the test concludes as `no_charlie_report`.
+msg4_timeout_rearms_then_expires(_Config) ->
+    {Events, Started} = start_events(),
+    ok = gen_event:add_handler(i2p_events, i2p_events_tests_collector, [self()]),
+    try
+        {BobLocal, _BobRIBlock} = bob_local(),
+        BobHash = maps:get(hash, BobLocal),
+        {ok, BobListener} =
+            i2p_ssu2_listener:listen(<<"127.0.0.1">>, 0, BobLocal, self()),
+
+        {AliceLocal, AliceRIBlock} = alice_local(),
+        {ok, AliceListener} =
+            i2p_ssu2_listener:listen(<<"127.0.0.1">>, 0, AliceLocal, self()),
+        AlicePort = i2p_ssu2_listener:port(AliceListener),
+        RemoteOpts =
+            #{
+                host => <<"127.0.0.1">>,
+                port => i2p_ssu2_listener:port(BobListener),
+                static_key => maps:get(static_pub, BobLocal),
+                intro_key => maps:get(intro_key, BobLocal)
+            },
+        {ok, AlicePid, _} =
+            i2p_ssu2_conn:connect(AliceLocal, RemoteOpts, AliceRIBlock, AliceListener, alice),
+        unlink(AlicePid),
+
+        BobPid =
+            i2p_ct_helpers:wait_msg(
+                fun
+                    ({ssu2_ready, P, _Info, _RI}) when P =/= AlicePid -> {true, P};
+                    (_) -> false
+                end,
+                ?DATA_WINDOW
+            ),
+        _ = sys:replace_state(BobPid, fun(S) ->
+            Cfg = maps:get(config, S),
+            S#{config => Cfg#{peer_test_coordinator => self()}}
+        end),
+
+        Ip = <<127, 0, 0, 1>>,
+        ok = i2p_ssu2_conn:initiate_peertest(AlicePid, BobHash, AlicePort, Ip),
+
+        %% Wait until Alice has a pending test.
+        {Nonce, TestPid} =
+            i2p_ct_helpers:wait_msg(
+                fun(_) ->
+                    lists:foldl(
+                        fun(P, Acc) ->
+                            case Acc of
+                                false ->
+                                    S = sys:get_state(P),
+                                    case maps:get(pending_test, S, undefined) of
+                                        #{nonce := N} -> {true, {N, P}};
+                                        _ -> false
+                                    end;
+                                _ ->
+                                    Acc
+                            end
+                        end,
+                        false,
+                        [AlicePid, BobPid]
+                    )
+                end,
+                ?DATA_WINDOW
+            ),
+
+        %% Simulate congestion: message 1 is still queued and the total budget
+        %% is far in the future. The timeout must re-arm, not report.
+        _ = sys:replace_state(TestPid, fun(S) ->
+            PT = maps:get(pending_test, S),
+            FakeMsg1 = [{peertest, 1, 0, 0, <<0:256>>, 2, Nonce, 1, AlicePort, Ip, <<>>}],
+            Q = queue:in(FakeMsg1, maps:get(send_queue, S, queue:new())),
+            S#{
+                send_queue => Q,
+                pending_test => PT#{
+                    msg4_deadline => erlang:monotonic_time(millisecond) + 60000
+                }
+            }
+        end),
+        TestPid ! {peertest_msg4_timeout, Nonce},
+        timer:sleep(200),
+        false = mailbox_has_peertest_result(),
+        #{pending_test := PT1} = sys:get_state(TestPid),
+        true = is_reference(maps:get(msg4_ref, PT1)),
+
+        %% Budget exhausted with no Charlie evidence: now it must report.
+        _ = sys:replace_state(TestPid, fun(S) ->
+            PT = maps:get(pending_test, S),
+            S#{pending_test => PT#{msg4_deadline => erlang:monotonic_time(millisecond) - 1}}
+        end),
+        TestPid ! {peertest_msg4_timeout, Nonce},
+        ok =
+            i2p_ct_helpers:wait_msg(
+                fun
+                    ({peertest_result, ipv4, {unknown, no_charlie_report}}) -> {true, ok};
+                    (_) -> false
+                end,
+                ?DATA_WINDOW
+            )
+    after
+        gen_event:delete_handler(i2p_events, i2p_events_tests_collector, []),
+        case Started of
+            true -> catch gen_server:stop(Events);
+            false -> ok
+        end
+    end.
+
+%% A msg4 timeout must not override out-of-session Charlie evidence. If message
+%% 5 already arrived, the result is reachable regardless of msg4 timing.
+msg4_timeout_seen5_judges_reachable(_Config) ->
+    {Events, Started} = start_events(),
+    ok = gen_event:add_handler(i2p_events, i2p_events_tests_collector, [self()]),
+    try
+        {BobLocal, _BobRIBlock} = bob_local(),
+        BobHash = maps:get(hash, BobLocal),
+        {ok, BobListener} =
+            i2p_ssu2_listener:listen(<<"127.0.0.1">>, 0, BobLocal, self()),
+
+        {AliceLocal, AliceRIBlock} = alice_local(),
+        {ok, AliceListener} =
+            i2p_ssu2_listener:listen(<<"127.0.0.1">>, 0, AliceLocal, self()),
+        AlicePort = i2p_ssu2_listener:port(AliceListener),
+        RemoteOpts =
+            #{
+                host => <<"127.0.0.1">>,
+                port => i2p_ssu2_listener:port(BobListener),
+                static_key => maps:get(static_pub, BobLocal),
+                intro_key => maps:get(intro_key, BobLocal)
+            },
+        {ok, AlicePid, _} =
+            i2p_ssu2_conn:connect(AliceLocal, RemoteOpts, AliceRIBlock, AliceListener, alice),
+        unlink(AlicePid),
+
+        BobPid =
+            i2p_ct_helpers:wait_msg(
+                fun
+                    ({ssu2_ready, P, _Info, _RI}) when P =/= AlicePid -> {true, P};
+                    (_) -> false
+                end,
+                ?DATA_WINDOW
+            ),
+        _ = sys:replace_state(BobPid, fun(S) ->
+            Cfg = maps:get(config, S),
+            S#{config => Cfg#{peer_test_coordinator => self()}}
+        end),
+
+        Ip = <<127, 0, 0, 1>>,
+        ok = i2p_ssu2_conn:initiate_peertest(AlicePid, BobHash, AlicePort, Ip),
+
+        {Nonce, TestPid} =
+            i2p_ct_helpers:wait_msg(
+                fun(_) ->
+                    lists:foldl(
+                        fun(P, Acc) ->
+                            case Acc of
+                                false ->
+                                    S = sys:get_state(P),
+                                    case maps:get(pending_test, S, undefined) of
+                                        #{nonce := N} -> {true, {N, P}};
+                                        _ -> false
+                                    end;
+                                _ ->
+                                    Acc
+                            end
+                        end,
+                        false,
+                        [AlicePid, BobPid]
+                    )
+                end,
+                ?DATA_WINDOW
+            ),
+
+        %% Charlie's message 5 arrived but message 4 is still unseen/delayed.
+        _ = sys:replace_state(TestPid, fun(S) ->
+            PT = maps:get(pending_test, S),
+            S#{pending_test => PT#{seen5 => true, judge_ref => undefined}}
+        end),
+        TestPid ! {peertest_msg4_timeout, Nonce},
+        ok =
+            i2p_ct_helpers:wait_msg(
+                fun
+                    ({peertest_result, ipv4, {reachable, undefined}}) -> {true, ok};
+                    (_) -> false
+                end,
+                ?DATA_WINDOW
+            )
+    after
+        gen_event:delete_handler(i2p_events, i2p_events_tests_collector, []),
+        case Started of
+            true -> catch gen_server:stop(Events);
+            false -> ok
+        end
+    end.
+
+%% A congestion-delayed message 4 that arrives after a re-arm must still be
+%% processed normally. The timeout re-arms while delivery is pending; the later
+%% accept drives the normal seen4/settle path.
+msg4_timeout_delayed_msg4_delivered(_Config) ->
+    {BobLocal, _BobRIBlock} = bob_local(),
+    BobHash = maps:get(hash, BobLocal),
+    {ok, BobListener} =
+        i2p_ssu2_listener:listen(<<"127.0.0.1">>, 0, BobLocal, self()),
+
+    {AliceLocal, AliceRIBlock} = alice_local(),
+    {ok, AliceListener} =
+        i2p_ssu2_listener:listen(<<"127.0.0.1">>, 0, AliceLocal, self()),
+    AlicePort = i2p_ssu2_listener:port(AliceListener),
+    RemoteOpts =
+        #{
+            host => <<"127.0.0.1">>,
+            port => i2p_ssu2_listener:port(BobListener),
+            static_key => maps:get(static_pub, BobLocal),
+            intro_key => maps:get(intro_key, BobLocal)
+        },
+    {ok, AlicePid, _} =
+        i2p_ssu2_conn:connect(AliceLocal, RemoteOpts, AliceRIBlock, AliceListener, alice),
+    unlink(AlicePid),
+
+    %% Capture Bob's session and make it coordinator-owned so message 1 is not
+    %% auto-rejected; this lets us control when message 4 arrives.
+    BobPid =
+        i2p_ct_helpers:wait_msg(
+            fun
+                ({ssu2_ready, P, _Info, _RI}) when P =/= AlicePid -> {true, P};
+                (_) -> false
+            end,
+            ?DATA_WINDOW
+        ),
+    _ = sys:replace_state(BobPid, fun(S) ->
+        Cfg = maps:get(config, S),
+        S#{config => Cfg#{peer_test_coordinator => self()}}
+    end),
+
+    Ip = <<127, 0, 0, 1>>,
+    ok = i2p_ssu2_conn:initiate_peertest(AlicePid, BobHash, AlicePort, Ip),
+
+    {Nonce, TestPid} =
+        i2p_ct_helpers:wait_msg(
+            fun(_) ->
+                lists:foldl(
+                    fun(P, Acc) ->
+                        case Acc of
+                            false ->
+                                S = sys:get_state(P),
+                                case maps:get(pending_test, S, undefined) of
+                                    #{nonce := N} -> {true, {N, P}};
+                                    _ -> false
+                                end;
+                            _ ->
+                                Acc
+                        end
+                    end,
+                    false,
+                    [AlicePid, BobPid]
+                )
+            end,
+            ?DATA_WINDOW
+        ),
+
+    %% First timeout sees pending delivery and re-arms.
+    _ = sys:replace_state(TestPid, fun(S) ->
+        PT = maps:get(pending_test, S),
+        FakeMsg1 = [{peertest, 1, 0, 0, <<0:256>>, 2, Nonce, 1, AlicePort, Ip, <<>>}],
+        Q = queue:in(FakeMsg1, maps:get(send_queue, S, queue:new())),
+        S#{
+            send_queue => Q,
+            pending_test => PT#{msg4_deadline => erlang:monotonic_time(millisecond) + 60000}
+        }
+    end),
+    TestPid ! {peertest_msg4_timeout, Nonce},
+    timer:sleep(200),
+    #{pending_test := PT1} = sys:get_state(TestPid),
+    true = is_reference(maps:get(msg4_ref, PT1)),
+    false = maps:get(seen4, PT1),
+
+    %% Message 4 arrives late: deliver an accept through the session's peertest
+    %% handler. This exercises the normal acceptance path after a re-arm.
+    Ts = erlang:system_time(second),
+    Msg4 = {peertest, 4, 0, 0, <<0:256>>, 2, Nonce, Ts, AlicePort, Ip, <<>>},
+    _ = sys:replace_state(TestPid, fun(S) ->
+        i2p_ssu2_conn:handle_peertest([Msg4], S)
+    end),
+    timer:sleep(100),
+    #{pending_test := PT2} = sys:get_state(TestPid),
+    true = maps:get(seen4, PT2),
+    ok.
+
+mailbox_has_peertest_result() ->
+    {messages, Ms} = erlang:process_info(self(), messages),
+    lists:any(
+        fun
+            ({peertest_result, _, _}) -> true;
+            (_) -> false
+        end,
+        Ms
+    ).
 
 %% Bring up the `i2p_events` bus for a test that must observe emitted events,
 %% tolerating a manager already started by another test in the same run.

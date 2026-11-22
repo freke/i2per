@@ -578,7 +578,7 @@ stb_endpoint_role_accepted(_Config) ->
                 maps:get(hash, OtherRouter),
                 EncRecords
             ),
-        Records1 = i2p_tunnel:apply_build_reply(HopInfo0, 0, EncRecords),
+        Records1 = i2p_tunnel:apply_build_reply(HopInfo0, 0, EncRecords, 0),
         Stb = i2p_i2np:short_tunnel_build(Records1),
         MsgID = crypto:strong_rand_bytes(4),
         i2p_tunnel_srv ! {i2np, self(), CreatorHash, Stb#{msg_id := MsgID}},
@@ -1283,7 +1283,7 @@ forward_stb(HopMap, Hash, Records, Stop, RevInfos) ->
         maps:get(hash, Router),
         Records
     ),
-    Records1 = i2p_tunnel:apply_build_reply(Info, 0, Records),
+    Records1 = i2p_tunnel:apply_build_reply(Info, 0, Records, 0),
     Next = maps:get(next_hash, Info),
     case Stop(Info, Next) of
         true ->
@@ -1584,7 +1584,7 @@ otbrm_roundtrip(_Config) ->
                         maps:get(hash, Router),
                         Records
                     ),
-                    i2p_tunnel:apply_build_reply(Info, 0, Records)
+                    i2p_tunnel:apply_build_reply(Info, 0, Records, 0)
                 end,
                 EncRecords,
                 lists:zip(lists:seq(1, 3), HopRouters)

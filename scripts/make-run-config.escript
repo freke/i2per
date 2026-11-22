@@ -15,16 +15,23 @@
 %%
 %% Defaults: `config/sys.config` -> `/tmp/i2per-run.config`.
 %%
-%% Only five keys change:
-%%   live_network  true
-%%   ssu2          prefer_udp    (serve SSU2 over UDP and dial it first, so a
-%%                 dev run binds both the NTCP2 TCP listener and the SSU2 UDP
-%%                 listener; the release profile stays `no_udp`)
-%%   seeds         []            (added only when absent; empty is a valid list)
-%%   reseed        #{enabled => true}  (added only when absent)
-%%   tunnel_pool   #{outbound => 2, inbound => 2, exploratory => 2}
-%%                 (added only when absent; without it the manager only builds
-%%                 on explicit calls, so a dev run would show no tunnels)
+%% Dev-run profile: everything the stock config leaves off that a live run
+%% can use is on, mirroring `config/sys.config.live`:
+%%
+%%   live_network       true        (join the network; reseed + peer dialing)
+%%   ssu2               prefer_udp  (serve SSU2 and dial UDP first; NTCP2
+%%                                   stays bound, so both transports are on)
+%%   host               0.0.0.0     (bind all interfaces)
+%%   listen_host        0.0.0.0     (NTCP2/SSU2 listeners on all interfaces)
+%%   published_host     undefined   (no pin: UPnP and SSU2 discovery set it)
+%%   allow_private_host true        (dev run may publish LAN/loopback)
+%%   ntcp2_published    true        (publish the NTCP2 address)
+%%   upnp               true        (discover the gateway, install NTCP2+SSU2
+%%                                   mappings, publish the gateway's external IP)
+%%   seeds              []          (self-seed only; reseed is the peer source)
+%%   reseed             enabled
+%%   tunnel_pool        3/3/2       (run outbound, inbound and exploratory pools)
+%%   log_level          debug
 %%
 %% `seeds` must be present for `f:i2per_sup:resolve_local/0` to build the local
 %% router info; an empty list is what makes reseed the only source of peers.
@@ -37,7 +44,7 @@ main(Args) ->
     Props1 = enable_live(Props),
     Apps1 = lists:keyreplace(i2per, 1, Apps, {i2per, Props1}),
     ok = file:write_file(Dst, render(Apps1, Src)),
-    io:format("wrote ~s from ~s (live_network=true, reseed enabled)~n", [Dst, Src]).
+    io:format("wrote ~s from ~s (dev-run profile: live, SSU2+NTCP2, UPnP, published_host unpinned)~n", [Dst, Src]).
 
 paths([]) ->
     {"config/sys.config", "/tmp/i2per-run.config"};
@@ -54,11 +61,17 @@ enable_live(Props) ->
     Props2 = set(host, <<"0.0.0.0">>, Props1),
     Props3 = set(ssu2, prefer_udp, Props2),
     Props4 = add_default(listen_host, <<"0.0.0.0">>, Props3),
-    Props5 = add_default(published_host, <<"127.0.0.1">>, Props4),
-    Props6 = add_default(log_level, debug, Props5),
-    Props7 = add_default(seeds, [], Props6),
-    Props8 = add_default(reseed, #{enabled => true}, Props7),
-    add_default(tunnel_pool, #{outbound => 2, inbound => 2, exploratory => 2}, Props8).
+    %% No `published_host` pin: the stock config omits it, and setting it to a
+    %% loopback/private address would make `i2p_peer` refuse UPnP and SSU2
+    %% discovery. `undefined` is handled everywhere as "no pin".
+    Props5 = set(published_host, undefined, Props4),
+    Props6 = set(ntcp2_published, true, Props5),
+    Props7 = set(upnp, true, Props6),
+    Props8 = add_default(allow_private_host, true, Props7),
+    Props9 = add_default(log_level, debug, Props8),
+    Props10 = add_default(seeds, [], Props9),
+    Props11 = add_default(reseed, #{enabled => true}, Props10),
+    add_default(tunnel_pool, #{outbound => 3, inbound => 3, exploratory => 2}, Props11).
 
 set(Key, Value, Props) ->
     case lists:keymember(Key, 1, Props) of

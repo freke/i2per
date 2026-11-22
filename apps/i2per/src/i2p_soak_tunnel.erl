@@ -913,7 +913,7 @@ walk(Hash, Records, Fabric, Stop, Seen, Depth) ->
                     maps:get(hash, Hop),
                     Records
                 ),
-                Sealed = i2p_tunnel:apply_build_reply(Info, 0, Records),
+                Sealed = i2p_tunnel:apply_build_reply(Info, 0, Records, 0),
                 Next = maps:get(next_hash, Info),
                 case Stop(Info, Next) orelse Next =:= our_hash(Fabric) of
                     true -> {ok, lists:reverse([Info | Seen]), Sealed};

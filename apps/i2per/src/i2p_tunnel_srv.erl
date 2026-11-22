@@ -222,6 +222,11 @@ ok = i2p_tunnel_srv:stop().
 -define(DEFAULT_HOPS, 3).
 -define(SWEEP_INTERVAL_MS, 60000).
 -define(POOL_TICK_MS, 30000).
+%% The 0.9.68 tunnel-testing cadence: each established outbound tunnel gets
+%% one DeliveryStatus through the tunnel every interval; a receipt that does
+%% not arrive within the timeout is an ordinary failure signal.
+-define(TUNNEL_TEST_INTERVAL_MS, 60_000).
+-define(TUNNEL_TEST_TIMEOUT_MS, 90_000).
 
 -doc """
 Tunnel manager state: our identity keys, pending builds (outbound and
@@ -245,7 +250,11 @@ tunnel-build acceptance (`none` = unlimited).
     next_tunnel_id := non_neg_integer(),
     transit_bucket := i2p_token_bucket:bucket() | none | disabled,
     build_bucket := i2p_token_bucket:bucket() | none | disabled,
-    build_backoff => #{i2p_tunnel_build:pool() => i2p_tunnel_build:build_backoff()}
+    build_backoff => #{i2p_tunnel_build:pool() => i2p_tunnel_build:build_backoff()},
+    %% Outstanding 0.9.68 tunnel-test DeliveryStatus receipts: message ID →
+    %% the test's send time, set by `f:send_tunnel_test/2`.
+    tunnel_tests => #{i2p_i2np:message_id() => #{sent_at => non_neg_integer()}},
+    tunnel_test_ref => reference()
 }.
 
 -doc """
@@ -579,6 +588,51 @@ send_via_outbound(TunnelID, Delivery, StdMsg) ->
     gen_server:call(?MODULE, {send_via_outbound, TunnelID, Delivery, StdMsg}).
 
 -doc """
+Send one DeliveryStatus (type 10) through an outbound tunnel as a 0.9.68
+tunnel test.
+
+The test's message ID is both the message's `msg_id` and the body's acked
+message ID; the DeliveryStatus is delivered into our inbound tunnels (the
+`{tunnel, GatewayHash, TunnelID}` delivery names one, its receive ID being
+the key of the `inbound` map). When the DeliveryStatus arrives back at the
+endpoint, `dispatch_local_message/2` reports `{tunnel_test_ok, MsgID}` and
+this entry is erased; the periodic `tunnel_test_tick` expires entries that
+get no receipt in time.
+
+Input: `TunnelID` — the outbound tunnel's first-hop receive ID (as returned
+by `f:pick_outbound/0`).
+
+Output: the updated state with the test registered in `tunnel_tests`, when a
+DeliveryStatus was sent and an inbound tunnel exists.
+""".
+-spec send_tunnel_test(0..16#FFFFFFFF, tunnel_srv_state()) -> tunnel_srv_state().
+send_tunnel_test(TunnelID, #{inbound := Inbound, tunnel_tests := Tests} = State) ->
+    case maps:keys(Inbound) of
+        [] ->
+            State;
+        [InbTunID | _] ->
+            TestID = i2p_i2np:fresh_msg_id(),
+            NowMs = erlang:system_time(millisecond),
+            Wire =
+                i2p_i2np:encode_std(
+                    #{
+                        type => i2p_i2np:type_delivery_status(),
+                        msg_id => TestID,
+                        expiration_ms => 60_000,
+                        body => <<TestID/binary, NowMs:64/big>>
+                    }
+                ),
+            Delivery = {tunnel, maps:get(hash, maps:get(local, State)), InbTunID},
+            case send_via_outbound(TunnelID, Delivery, Wire) of
+                ok ->
+                    i2p_counters:add(tunnel_tests_sent, 1),
+                    State#{tunnel_tests := maps:put(TestID, #{sent_at => NowMs}, Tests)};
+                error ->
+                    State
+            end
+    end.
+
+-doc """
 Publish a LeaseSet2 for a SAM destination (fire-and-forget).
 
 The destination is recorded and publication is attempted immediately: the
@@ -657,6 +711,7 @@ clear_transit() ->
 init([Local]) ->
     erlang:send_after(?SWEEP_INTERVAL_MS, self(), sweep),
     erlang:send_after(?POOL_TICK_MS, self(), pool_tick),
+    TestTick = erlang:send_after(?TUNNEL_TEST_INTERVAL_MS, self(), tunnel_test_tick),
     {ok, #{
         local => Local,
         pending => #{},
@@ -672,7 +727,9 @@ init([Local]) ->
         next_tunnel_id => i2p_tunnel_build:generate_tunnel_id_base(),
         transit_bucket => init_bucket(transit_bandwidth_kbps, 1024),
         build_bucket => init_bucket(tunnel_build_rate, 1),
-        build_backoff => #{}
+        build_backoff => #{},
+        tunnel_tests => #{},
+        tunnel_test_ref => TestTick
     }}.
 
 handle_call(status, _From, State) ->
@@ -737,9 +794,22 @@ handle_cast(stop, #{pending := Pending, pending_in := PendingIn} = State) ->
         fun(_MsgID, #{timer_ref := Ref}) -> erlang:cancel_timer(Ref) end,
         PendingIn
     ),
+    _ =
+        case maps:find(tunnel_test_ref, State) of
+            {ok, Ref} -> erlang:cancel_timer(Ref);
+            error -> ok
+        end,
     {stop, normal, State};
 handle_cast({i2np, ConnPid, PeerHash, Msg}, State) ->
     {noreply, i2p_tunnel_relay:handle_routed_i2np(ConnPid, PeerHash, Msg, State)};
+handle_cast({tunnel_test_ok, MsgID}, State) ->
+    case maps:take(MsgID, maps:get(tunnel_tests, State, #{})) of
+        {_Test, Tests} ->
+            i2p_counters:add(tunnel_tests_ok, 1),
+            {noreply, State#{tunnel_tests := Tests}};
+        error ->
+            {noreply, State}
+    end;
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
@@ -777,6 +847,32 @@ handle_info({build_timeout, MsgID}, #{pending := Pending, pending_in := PendingI
 handle_info(sweep, State) ->
     erlang:send_after(?SWEEP_INTERVAL_MS, self(), sweep),
     {noreply, i2p_tunnel_publish:do_sweep(State)};
+handle_info(tunnel_test_tick, State) ->
+    NowMs = erlang:system_time(millisecond),
+    {Expired, Pending} =
+        maps:fold(
+            fun(TestID, #{sent_at := Sent} = Entry, {Exp, Pend}) ->
+                case NowMs - Sent > ?TUNNEL_TEST_TIMEOUT_MS of
+                    true -> {maps:put(TestID, Entry, Exp), Pend};
+                    false -> {Exp, maps:put(TestID, Entry, Pend)}
+                end
+            end,
+            {#{}, #{}},
+            maps:get(tunnel_tests, State, #{})
+        ),
+    lists:foreach(
+        fun(_TestID) -> i2p_counters:add(tunnel_test_timeouts, 1) end,
+        maps:keys(Expired)
+    ),
+    State1 = State#{tunnel_tests := Pending},
+    State2 =
+        maps:fold(
+            fun(TunID, _Entry, Acc) -> send_tunnel_test(TunID, Acc) end,
+            State1,
+            maps:merge(maps:get(tunnels, State, #{}), maps:get(exploratory, State, #{}))
+        ),
+    Ref = erlang:send_after(?TUNNEL_TEST_INTERVAL_MS, self(), tunnel_test_tick),
+    {noreply, State2#{tunnel_test_ref := Ref}};
 handle_info(pool_tick, State) ->
     erlang:send_after(?POOL_TICK_MS, self(), pool_tick),
     {noreply, i2p_tunnel_publish:do_pool_tick(State)};

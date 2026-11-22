@@ -220,7 +220,14 @@ seal_and_forward(Msg, HopInfo, Records, State) ->
     %% transit participation that left no trace at all. One event per denied
     %% record, so one per build request — never per relayed frame.
     maybe_deny(recv_tunnel_id(HopInfo), Denied),
-    Records1 = i2p_tunnel:apply_build_reply(HopInfo, Ret, Records),
+    %% The Prop168 `b` figure is the transit relay cap
+    %% (`transit_bandwidth_kbps`), the available bandwidth v1 reports.
+    AvailableBw =
+        case application:get_env(i2per, transit_bandwidth_kbps) of
+            {ok, V} when is_integer(V), V > 0 -> V;
+            _ -> 0
+        end,
+    Records1 = i2p_tunnel:apply_build_reply(HopInfo, Ret, Records, AvailableBw),
     State3 =
         case Ret of
             0 ->
@@ -551,6 +558,10 @@ dispatch_local_message(StdMsg, State) ->
     case i2p_i2np:decode_std(StdMsg) of
         {ok, #{type := 11, body := GarlicBody}} ->
             dispatch_inbound_garlic(GarlicBody, State);
+        {ok, #{type := 10} = Msg} ->
+            %% A DeliveryStatus for us: a 0.9.68 tunnel-test receipt when it
+            %% matches an outstanding test (see `m:i2p_tunnel_srv`).
+            notify_tunnel_test_ok(maps:get(msg_id, Msg), State);
         {ok, #{type := T} = Msg} when T =:= 1; T =:= 3 ->
             %% End of the lookup flow: a responder pushed its DatabaseStore
             %% or DatabaseSearchReply into our inbound tunnel as a bare message.
@@ -581,6 +592,21 @@ dispatch_local_message(StdMsg, State) ->
         {ok, _Other} ->
             State;
         error ->
+            State
+    end.
+
+%% notify_tunnel_test_ok/2 — hand a DeliveryStatus receipt to the tunnel
+%% manager: `{tunnel_test_ok, MsgID}` for a 0.9.68 test this router sent
+%% through one of its outbound tunnels. The tunnel manager is the optional
+%% owner of outstanding tests; standalone tunnel servers run without it.
+-spec notify_tunnel_test_ok(i2p_i2np:message_id(), i2p_tunnel_srv:tunnel_srv_state()) ->
+    i2p_tunnel_srv:tunnel_srv_state().
+notify_tunnel_test_ok(MsgID, State) ->
+    case whereis(i2p_tunnel_srv) of
+        undefined ->
+            State;
+        Pid ->
+            Pid ! {tunnel_test_ok, MsgID},
             State
     end.
 

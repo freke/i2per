@@ -163,7 +163,7 @@ build_local(
     %% application release number.
     Opts = #{
         <<"netId">> => <<"2">>,
-        <<"router.version">> => <<"0.9.74">>,
+        <<"router.version">> => <<"0.9.46">>,
         <<"caps">> => local_caps()
     },
     RI = i2p_router_info:build(Identity, NowMs, Addresses, Opts, Seed),
@@ -459,7 +459,7 @@ rebuild_with_published_address(Local, NewHost, NewSsu2Port) when
     Addresses = i2p_transport:published_addresses(TransportLocal),
     Opts = #{
         <<"netId">> => <<"2">>,
-        <<"router.version">> => <<"0.9.74">>,
+        <<"router.version">> => <<"0.9.46">>,
         <<"caps">> => local_caps()
     },
     Fresh = i2p_router_info:build(Identity, erlang:system_time(millisecond), Addresses, Opts, Seed),

@@ -39,6 +39,12 @@ Emitted events (`t:event/0`):
   endpoint dialable from the open network. `IpBytes` are 4 or 16 bytes in
   network order. The peer manager adopts the endpoint unless the operator
   pinned `published_host` (#7ZVJ155)
+- `{observed_external_address, AddressType, {IpBytes, Port}, Source}` — the
+  same kind of endpoint, but observed from a type-13 Address block on an
+  ordinary established SSU2 Data packet (i2pd's path probes carry one). `Source`
+  is the observing peer's hash, or the session pid when no hash is known, so
+  the reachability manager can require independent witnesses before republishing
+  (#CEAGAC5)
 - `{reachability, ssu2, Status}` — the router's inbound reachability decision,
   derived from `peertest_result` events (`firewalled` | `reachable` | `unknown`)
 - `{lookup_failed, Key, Kind, Reason}` — a lookup did not produce its record; the
@@ -187,6 +193,12 @@ lookup service not being running, where there is no key and nothing was asked fo
     %% before adopting it. Consumed by the peer manager as an external-address
     %% discovery source.
     | {external_address, i2p_peertest:address_type(), {binary(), 1024..65535}}
+    %% An Address block from an established SSU2 Data packet. `Source` is the
+    %% observing peer's 32-byte hash, or the session pid before a hash is known;
+    %% reachability counts distinct sources before forwarding it to the peer
+    %% manager so one peer cannot churn the published RouterInfo (#CEAGAC5).
+    | {observed_external_address, i2p_peertest:address_type(), {binary(), 1024..65535},
+        binary() | pid()}
     | {reachability, ssu2, firewalled | reachable | unknown}
     | {ssu2_block_unhandled, atom()}
     | {ssu2_send_queue_full, atom()}

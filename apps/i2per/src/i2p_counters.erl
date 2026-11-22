@@ -380,6 +380,19 @@ counters() ->
         %% rather than a case that races the window.
         lookup_replies_dropped_no_tunnel,
 
+        %% %%%%% Tunnel manager: 0.9.68 tunnel testing %%%%%
+        %%
+        %% One DeliveryStatus per established outbound tunnel per minute
+        %% (`f:send_tunnel_test/2`); `ok` counts the receipts that matched an
+        %% outstanding test, `timeouts` the receipts that never came back.
+        %% `sent` vs. `ok` is the difference: sends without a receipt within
+        %% the timeout, so `sent - ok` grows exactly when a path looks broken
+        %% and that is the number an operator compares with "is our traffic
+        %% arriving".
+        tunnel_tests_sent,
+        tunnel_tests_ok,
+        tunnel_test_timeouts,
+
         %% %%%%% Peer manager: bounded structures %%%%%
         %%
         %% The peer manager holds three structures that would grow without bound

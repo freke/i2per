@@ -19,10 +19,14 @@
     peertest_results_reachability/1,
     one_firewalled_demotion_demotes_immediately/1,
     measured_reachability_drives_the_caps/1,
-    test_in_flight_moves_the_rung_to_testing/1
+    test_in_flight_moves_the_rung_to_testing/1,
+    ordinary_session_observations_need_two_witnesses/1,
+    pinned_host_blocks_ordinary_session_observations/1
 ]).
 
 -define(APP, i2per).
+-define(OBSERVED_IP, <<8, 8, 8, 8>>).
+-define(OBSERVED_PORT, 40000).
 
 suite() ->
     [{timetrap, 30000}].
@@ -33,7 +37,9 @@ all() ->
         peertest_results_reachability,
         one_firewalled_demotion_demotes_immediately,
         measured_reachability_drives_the_caps,
-        test_in_flight_moves_the_rung_to_testing
+        test_in_flight_moves_the_rung_to_testing,
+        ordinary_session_observations_need_two_witnesses,
+        pinned_host_blocks_ordinary_session_observations
     ].
 
 %% A private-host boot is no longer pinned to `own_config`: `allow_private_host`
@@ -169,6 +175,30 @@ test_in_flight_moves_the_rung_to_testing(_Config) ->
         stop_app()
     end.
 
+%% Ordinary-session Address blocks are hints, not reachability results. One
+%% peer naming an endpoint must not reach the peer manager; a second independent
+%% peer naming the same endpoint must (#CEAGAC5).
+ordinary_session_observations_need_two_witnesses(_Config) ->
+    with_peer_sink(fun() ->
+        observe(ipv4, {?OBSERVED_IP, ?OBSERVED_PORT}, <<"peer-a">>),
+        ?assertEqual(no_cast, wait_cast(100)),
+        observe(ipv4, {?OBSERVED_IP, ?OBSERVED_PORT}, <<"peer-b">>),
+        ?assertEqual(
+            {apply_external_address, ?OBSERVED_IP, ?OBSERVED_PORT}, wait_cast(2000)
+        )
+    end).
+
+%% The operator's pin outranks discovery from any source. Two witnesses are
+%% still not enough when `published_host` is set, because the same gate guards
+%% the peer-test path and the ordinary-session fallback (#CEAGAC5).
+pinned_host_blocks_ordinary_session_observations(_Config) ->
+    ok = application:set_env(?APP, published_host, <<"router.example">>),
+    with_peer_sink(fun() ->
+        observe(ipv4, {?OBSERVED_IP, ?OBSERVED_PORT}, <<"peer-a">>),
+        observe(ipv4, {?OBSERVED_IP, ?OBSERVED_PORT}, <<"peer-b">>),
+        ?assertEqual(no_cast, wait_cast(200))
+    end).
+
 %% ----------------------------------------------------------------------
 %% Fixture
 
@@ -184,6 +214,47 @@ stop_app() ->
     _ = application:unset_env(?APP, allow_private_host),
     _ = application:unset_env(?APP, measured_reachability),
     ok.
+
+%% Replace the peer manager with a sink that records the cast made by
+%% f:i2p_peer:apply_external_address/2, so the debounce gate can be observed at
+%% the bus boundary without booting a router with a real identity.
+with_peer_sink(Fun) ->
+    start_app(false),
+    try
+        %% With no identity the peer manager is not a child at all, so the
+        %% registered name is free to borrow for the duration of the case.
+        ?assertEqual(undefined, whereis(i2p_peer)),
+        true = register(i2p_peer, self()),
+        flush_casts(),
+        Fun()
+    after
+        unregister_sink(),
+        _ = application:unset_env(?APP, published_host),
+        stop_app()
+    end.
+
+observe(AddrType, {Ip, Port}, Source) ->
+    i2p_events:notify({observed_external_address, AddrType, {Ip, Port}, Source}).
+
+wait_cast(Timeout) ->
+    receive
+        {'$gen_cast', Cast} -> Cast
+    after Timeout ->
+        no_cast
+    end.
+
+flush_casts() ->
+    receive
+        {'$gen_cast', _Cast} -> flush_casts()
+    after 0 ->
+        ok
+    end.
+
+unregister_sink() ->
+    case whereis(i2p_peer) of
+        Sink when Sink =:= self() -> true = unregister(i2p_peer);
+        _Else -> ok
+    end.
 
 %% Poll `Query` until it equals `Expected`, or fail after 2 s. The decision is
 %% applied asynchronously after the peertest event, so assertions on it must

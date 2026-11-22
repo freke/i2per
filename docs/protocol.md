@@ -2225,6 +2225,18 @@ port as well as the address; UPnP address updates keep that discovered port.
 The event is `{external_address, AddressType, {IpBytes, Port}}` on the event
 bus, emitted after the `peertest_result` for the same test.
 
+The same Address block also appears on ordinary established-session Data
+packets: i2pd includes one in its path-challenge and path-response packets,
+naming the endpoint it sees for us. i2per forwards that as
+`{observed_external_address, AddressType, {IpBytes, Port}, Source}` on the event
+bus (`Source` is the observing peer's hash, or the session pid when no hash is
+known). It is a weaker hint than a concluded peer test, so the reachability
+manager requires two distinct peers to report the same endpoint within five
+minutes and spaces ordinary-session republishes at least one minute apart. Both
+paths end at `i2p_peer:apply_external_address/2`, where the `published_host` pin,
+port range, live-network publicness check and unchanged-endpoint check still
+decide whether the RouterInfo is rebuilt (#CEAGAC5).
+
 ##### Result state machine
 
 After message 4 is accepted and Charlie's address is available, Alice sends

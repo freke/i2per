@@ -8,6 +8,26 @@ CI refuses a tag that disagrees.
 
 ### Added
 
+- Spec-compliance features from ticket WCENW5E: (1) DatabaseLookup now sets
+  the ECIESFlag (bit 4, 0.9.46) with enclosed ECIES reply keys and replies to
+  ECIES routers with an Existing Session–sealed DatabaseStore/SearchReply —
+  the spec's AEAD reply path (`i2p_i2np:db_lookup_ecies/5`,
+  `db_lookup_ecies_via_tunnel/6`, `i2p_peer:send_reply_msg/4`); the version
+  gate is `router.version >= 0.9.46` per the spec's "must only be set when
+  sending to routers with version 0.9.46 or higher", and `router.version` is
+  now 0.9.46. (2) Tunnel build requests now parse the Prop168 Mapping of
+  build options (`i2p_tunnel:parse_build_options/1`) and the hop replies
+  include the `b` bandwidth option when the request specified `m` or `r`
+  (`i2p_tunnel:apply_build_reply/4`, Prop168 0.9.65); the creator records the
+  minimum reported `b` in the outbound tunnel entry. (3) 0.9.68 tunnel
+  testing: each established outbound tunnel receives a DeliveryStatus
+  through the tunnel every minute (`i2p_tunnel_srv:send_tunnel_test/2`),
+  receipts are matched by message ID and reported by the endpoint dispatcher,
+  and outstanding tests time out with new counters (`tunnel_tests_sent`,
+  `tunnel_tests_ok`, `tunnel_test_timeouts`). Client lookups for types 2-4
+  (LS2 options in HostReply) and owner-side LS2 service records are not in
+  this pass — see the WCENW5E ticket for the scope decision.
+
 - A `published_private` smoke profile that publishes the (possibly private) host address with `ntcp2_published=true` and `allow_private_host=true`, mirroring i2pd's LAN behaviour, so an i2per router can receive tunnel build replies on a LAN/VPN instead of being introducer-only (#28JHW04). Selectable via `--profile published_private` in `scripts/live_smoke.escript`.
 
 - A completed SSU2 peer test discovers the router's external SSU2 endpoint from
@@ -16,6 +36,13 @@ CI refuses a tag that disagrees.
   (#7ZVJ155). Charlie sends message 7 under Alice's introduction key as the spec
   requires, so a router behind NAT can become reachable without manual
   configuration.
+
+- Established SSU2 Data packets now provide a second external-address discovery
+  path: their type-13 Address blocks (i2pd's path probes carry one) are reported
+  by the session and forwarded to the peer manager only when two distinct peers
+  agree on the endpoint, with a minimum interval between republishes (#CEAGAC5).
+  The peer-test path, the `published_host` pin and the live-network publicness
+  gate are unchanged.
 
 ### Fixed
 

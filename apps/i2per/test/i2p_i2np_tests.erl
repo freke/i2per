@@ -8,7 +8,8 @@
 %%   - db_store/5 + decode_db_store/1: RouterInfo and LeaseSet store types,
 %%     reply-token variants, truncated bodies
 %%   - db_lookup/4 + decode_db_lookup/1: lookup-type flags, delivery flag,
-%%     excluded peers, overlong exclusion rejection
+%%     excluded peers, overlong exclusion rejection; the 0.9.46 ECIESFlag
+%%     tail round-trip (db_lookup_ecies*/5,6) and its missing-keys rejection
 %%   - db_search_reply/3 + decode_db_search_reply/1: round-trip, peer cap
 %%   - delivery_status/2 + decode_delivery_status/1: round-trip
 %%   - gzip_router_info/1: exact I2P gzip header bytes, round-trip against a
@@ -145,7 +146,8 @@ db_lookup_roundtrip_test() ->
     ?assertEqual(false, maps:get(encrypted, Decoded)),
     ?assertEqual(undefined, maps:get(delivery, Decoded)),
     ?assertEqual(Excluded, maps:get(excluded, Decoded)),
-    ?assertEqual(<<>>, maps:get(reply_encryption, Decoded)).
+    ?assertEqual(<<>>, maps:get(reply_encryption, Decoded)),
+    ?assertEqual(undefined, maps:get(ecies_reply, Decoded)).
 
 db_lookup_wire_layout_test() ->
     Key = <<16#AA:256>>,
@@ -200,6 +202,94 @@ db_lookup_truncated_test() ->
     ?assertEqual(
         error,
         i2p_i2np:decode_db_lookup(<<0:256, 1:8, 1, 2, 3>>)
+    ).
+
+db_lookup_ecies_roundtrip_test() ->
+    Key = crypto:strong_rand_bytes(32),
+    From = crypto:strong_rand_bytes(32),
+    Excluded = [crypto:strong_rand_bytes(32)],
+    ReplyKey = crypto:strong_rand_bytes(32),
+    ReplyTag = crypto:strong_rand_bytes(8),
+    Msg = i2p_i2np:db_lookup_ecies(Key, From, i2p_i2np:lookup_type_leaseset(), Excluded, #{
+        reply_key => ReplyKey,
+        reply_tag => ReplyTag
+    }),
+    ?assertEqual(i2p_i2np:type_database_lookup(), maps:get(type, Msg)),
+    Body = maps:get(body, Msg),
+    {ok, Decoded} = i2p_i2np:decode_db_lookup(Body),
+    ?assertEqual(leaseset, maps:get(type, Decoded)),
+    ?assertEqual(false, maps:get(encrypted, Decoded)),
+    ?assertEqual(undefined, maps:get(delivery, Decoded)),
+    ?assertEqual(Excluded, maps:get(excluded, Decoded)),
+    %% The verbatim tail is the enclosed reply keys.
+    ?assertEqual(<<ReplyKey/binary, 1:8, ReplyTag/binary>>, maps:get(reply_encryption, Decoded)),
+    ?assertEqual(#{reply_key => ReplyKey, reply_tag => ReplyTag}, maps:get(ecies_reply, Decoded)).
+
+db_lookup_ecies_wire_layout_test() ->
+    %% key(32) ‖ from(32) ‖ flags (exploratory 0x0C + ECIESFlag 0x10 = 0x1C) ‖
+    %% excluded size(2) = 0 ‖ reply_key(32) ‖ tags(1) ‖ reply_tag(8).
+    Key = crypto:strong_rand_bytes(32),
+    From = crypto:strong_rand_bytes(32),
+    ReplyKey = crypto:strong_rand_bytes(32),
+    ReplyTag = crypto:strong_rand_bytes(8),
+    Msg = i2p_i2np:db_lookup_ecies(
+        Key, From, i2p_i2np:lookup_type_exploratory(), [], #{
+            reply_key => ReplyKey,
+            reply_tag => ReplyTag
+        }
+    ),
+    Body = maps:get(body, Msg),
+    Expected =
+        <<Key/binary, From/binary, 16#1C, 0:16/big, ReplyKey/binary, 1:8, ReplyTag/binary>>,
+    ?assertEqual(Expected, Body).
+db_lookup_ecies_via_tunnel_test() ->
+    %% Flags = routerinfo (0x08) + deliveryFlag (0x01) + ECIESFlag (0x10) =
+    %% 0x19; the tunnel ID precedes the excluded count.
+    Key = <<16#AA:256>>,
+    From = <<16#BB:256>>,
+    ReplyKey = <<1:256>>,
+    ReplyTag = <<2:64>>,
+    Body = maps:get(
+        body,
+        i2p_i2np:db_lookup_ecies_via_tunnel(
+            Key, From, i2p_i2np:lookup_type_routerinfo(), 777, [], #{
+                reply_key => ReplyKey,
+                reply_tag => ReplyTag
+            }
+        )
+    ),
+    {ok, Decoded} = i2p_i2np:decode_db_lookup(Body),
+    ?assertEqual(routerinfo, maps:get(type, Decoded)),
+    ?assertEqual(#{tunnel_id => 777}, maps:get(delivery, Decoded)),
+    ?assertEqual(#{reply_key => ReplyKey, reply_tag => ReplyTag}, maps:get(ecies_reply, Decoded)).
+
+db_lookup_ecies_invalid_keys_test() ->
+    Key = crypto:strong_rand_bytes(32),
+    From = crypto:strong_rand_bytes(32),
+    ReplyTag = crypto:strong_rand_bytes(8),
+    %% A reply key that is not 32 bytes is a badarg, not a silent pass-through.
+    ?assertError(
+        badarg,
+        i2p_i2np:db_lookup_ecies(Key, From, 0, [], #{reply_key => <<1:64>>, reply_tag => ReplyTag})
+    ),
+    ?assertError(
+        badarg,
+        i2p_i2np:db_lookup_ecies(Key, From, 0, [], #{
+            reply_key => crypto:strong_rand_bytes(32),
+            reply_tag => <<1:32>>
+        })
+    ).
+
+db_lookup_ecies_flag_without_keys_test() ->
+    %% The spec requires the enclosed keys when the ECIESFlag is set, so a
+    %% body claiming the flag with a missing or truncated tail is an error.
+    Key = crypto:strong_rand_bytes(32),
+    From = crypto:strong_rand_bytes(32),
+    ?assertEqual(error, i2p_i2np:decode_db_lookup(<<Key/binary, From/binary, 16#1C, 0:16/big>>)),
+    %% One byte into the tail is truncated too.
+    ?assertEqual(
+        error,
+        i2p_i2np:decode_db_lookup(<<Key/binary, From/binary, 16#1C, 0:16/big, 1:256>>)
     ).
 
 %%% --------------------------------------------------------------------------

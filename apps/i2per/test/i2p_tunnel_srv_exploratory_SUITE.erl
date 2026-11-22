@@ -177,7 +177,7 @@ outbound_completes_into_exploratory_map(_Config) ->
                         maps:get(hash, Router),
                         Records
                     ),
-                    i2p_tunnel:apply_build_reply(Info, 0, Records)
+                    i2p_tunnel:apply_build_reply(Info, 0, Records, 0)
                 end,
                 EncRecords,
                 lists:sublist(HopRouters, 2)
@@ -256,7 +256,7 @@ inbound_completes_into_exploratory_in_map(_Config) ->
             HopHash,
             EncRecords
         ),
-        FinalRecords = i2p_tunnel:apply_build_reply(Info, 0, EncRecords),
+        FinalRecords = i2p_tunnel:apply_build_reply(Info, 0, EncRecords, 0),
 
         MsgID = crypto:strong_rand_bytes(4),
         ok = inject_pending_inbound(MsgID, #{

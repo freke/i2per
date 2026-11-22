@@ -34,7 +34,7 @@ Rec = i2p_tunnel:build_request_record(RecvID, NextID, NextHash, #{}),
 
 %% The hop seals its reply into its own slot, layers every other slot
 %% with ChaCha20(reply_key, iv[slot]), and forwards the modified STB
-Records' = i2p_tunnel:apply_build_reply(HopInfo, 0, Records),
+Records' = i2p_tunnel:apply_build_reply(HopInfo, 0, Records, 0),
 
 %% Creator processes the returned OTBRM: strips relay layers, then
 %% AEAD-opens each hop's own record to get the 202-byte reply plaintexts
@@ -61,8 +61,9 @@ Wire = i2p_tunnel:encrypt_layer(Frame0, LayerKeys, IVKey),
 
 -export([
     build_request_record/4,
+    parse_build_options/1,
     process_short_tunnel_build/4,
-    apply_build_reply/3,
+    apply_build_reply/4,
     process_otbrm/2,
     encrypt_layer/3,
     decrypt_layer/3,
@@ -106,6 +107,9 @@ from the `SMTunnelLayerKey` HKDF; the reply-sealing keys (`reply_key`,
     iv_key := i2p_crypto:key(),
     reply_key := i2p_crypto:key(),
     noise_h := i2p_crypto:hash(),
+    %% Request build options (Prop168 `m`/`r`/`l`, `b` comes back in the
+    %% reply record): empty `#{}` when the hop did not send any.
+    request_options => i2p_router_info:mapping(),
     %% Endpoint-role records only: ExistingSession (RGarlic) wrap material
     %% for the outbound build reply this hop assembles and delivers.
     rgarlic_key => i2p_crypto:key() | undefined,
@@ -254,14 +258,19 @@ endpoint (assembling the OTBRM) use this same transformation before sending.
 
 Input: `HopInfo` — our config from `f:process_short_tunnel_build/4`;
 `RetCode` — 0 for accepted, 30 for rejected (e.g. bandwidth);
-`Records` — the incoming 218-byte encrypted records.
+`Records` — the incoming 218-byte encrypted records; `AvailableBw` — the
+bandwidth (KBps) this hop can offer for the new tunnel, the Prop168 `b` value
+in the reply record when the request specified `m` or `r`.
 Output: the transformed record list ready to forward.
 """.
--spec apply_build_reply(hop_info(), 0..255, [binary()]) -> [binary()].
+-spec apply_build_reply(hop_info(), 0..255, [binary()], non_neg_integer()) -> [binary()].
 apply_build_reply(
-    #{record_index := Idx, reply_key := RK, noise_h := Hf}, RetCode, Records
+    #{record_index := Idx, reply_key := RK, noise_h := Hf} = HopInfo, RetCode, Records, AvailableBw
 ) ->
-    OwnPlain = <<16#00, 16#00, (crypto:strong_rand_bytes(199))/binary, RetCode:8>>,
+    OwnPlain =
+        reply_own_plain(
+            maps:get(request_options, HopInfo, #{}), AvailableBw, RetCode
+        ),
     {RevRecs, _} =
         lists:foldl(
             fun(Rec, {Acc, J}) ->
@@ -276,6 +285,28 @@ apply_build_reply(
             Records
         ),
     lists:reverse(RevRecs).
+
+%% reply_own_plain/3 — the hop's own reply-record plaintext (202 bytes): the
+%% build-reply options Mapping at offset 0, random padding, and the ret code
+%% at offset 201.
+-spec reply_own_plain(i2p_router_info:mapping(), non_neg_integer(), 0..255) -> binary().
+reply_own_plain(ReqOpts, AvailableBw, RetCode) ->
+    Mapping = bandwidth_reply_mapping(ReqOpts, AvailableBw),
+    Padding = max(0, 201 - byte_size(Mapping)),
+    <<Mapping/binary, (crypto:strong_rand_bytes(Padding))/binary, RetCode:8>>.
+
+%% bandwidth_reply_mapping/2 — the Prop168 `b` reply option ("bandwidth
+%% available for this tunnel", a KBps decimal string), or an empty Mapping
+%% when the request did not specify `m` or `r` ("The participating router
+%% should include this if either 'm' or 'r' was specified").
+-spec bandwidth_reply_mapping(i2p_router_info:mapping(), non_neg_integer()) -> binary().
+bandwidth_reply_mapping(ReqOpts, AvailableBw) ->
+    case maps:get(<<"m">>, ReqOpts, maps:get(<<"r">>, ReqOpts, undefined)) of
+        undefined ->
+            <<0:16>>;
+        _ ->
+            i2p_router_info:encode_mapping(#{<<"b">> => integer_to_binary(AvailableBw)})
+    end.
 
 -doc """
 Process an OTBRM reply message (creator side).
@@ -630,7 +661,7 @@ aes_ecb_decrypt(Key, <<Block:16/binary>>) ->
 %% encryption type, and a transit record whose next hop is our own hash.
 decode_record(Plain, Ck1, Index, Hf, OurIdHash) ->
     <<RecvID:32/big, NextID:32/big, NextHash:32/binary, Flag:8, _MoreFlags:16, EncType:8,
-        _ReqTime:32, _ReqExp:32, SendMsgID:4/binary, _Rest/binary>> = Plain,
+        _ReqTime:32, _ReqExp:32, SendMsgID:4/binary, Rest/binary>> = Plain,
     IsGW = (Flag band 16#80) =/= 0,
     IsEP = (Flag band 16#40) =/= 0,
     case {EncType =:= 0, IsEP orelse NextHash =/= OurIdHash} of
@@ -658,11 +689,46 @@ decode_record(Plain, Ck1, Index, Hf, OurIdHash) ->
                 reply_key => maps:get(reply_key, Keys),
                 noise_h => Hf,
                 rgarlic_key => maps:get(rgarlic_key, Keys, undefined),
-                rgarlic_tag => maps:get(rgarlic_tag, Keys, undefined)
+                rgarlic_tag => maps:get(rgarlic_tag, Keys, undefined),
+                request_options => parse_build_options(Rest)
             }};
         _ ->
             error
     end.
+
+%%%%%%% %%% Build Options (Prop168) %%%%%%%
+
+-doc """
+The Mapping of build options at offset 56 of a request-record plaintext
+(the Mapping starts right after the 4-byte SendMsgID).
+
+Input: `Bin` — the remainder of the 154-byte plaintext after the SendMsgID.
+Output: `i2p_router_info:mapping()` — the parsed `k=v;` pairs, or `badarg`
+when the leading `Size ‖ pairs` prefix is missing or malformed (the
+remainder after the Mapping is random padding, so only the size-prefixed
+pairs are trusted).
+""".
+-spec parse_build_options(<<_:16, _:_*8>>) -> i2p_router_info:mapping().
+parse_build_options(<<MapSize:16/big, Pairs:MapSize/binary, _Pad/binary>>) when MapSize =< 98 ->
+    parse_build_options_entries(Pairs, #{});
+parse_build_options(_) ->
+    error(badarg).
+
+%% parse_build_options_entries/2 — the `k=v;` pair list of a build-options
+%% Mapping. The mapping is `KeyLen ‖ key ‖ $= ‖ ValLen ‖ value ‖ $;` per pair
+%% (see `m:i2p_router_info:encode_mapping_pair/2`); the values are decimal
+%% strings (m/r/l/b are bandwidths in KBps).
+-spec parse_build_options_entries(binary(), i2p_router_info:mapping()) ->
+    i2p_router_info:mapping().
+parse_build_options_entries(<<>>, Acc) ->
+    Acc;
+parse_build_options_entries(
+    <<KeyLen:8, Key:KeyLen/binary, $=, ValLen:8, Val:ValLen/binary, $;, Rest/binary>>,
+    Acc
+) ->
+    parse_build_options_entries(Rest, Acc#{Key => Val});
+parse_build_options_entries(_, _) ->
+    error(badarg).
 
 %% strip_relay_layers/2 — peel each slot's surviving relay layers. Slot J
 %% carries the reply keys of hops J+1 .. N-1 (hops after it); earlier hops'

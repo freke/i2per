@@ -705,6 +705,7 @@ finish_build(Build, Records, State) ->
     case i2p_tunnel:process_otbrm(Records, HopKeys) of
         {ok, Plains} ->
             Rets = [Ret || <<_:?REPLY_RET_OFFSET/binary, Ret:8>> <- Plains],
+            Bandwidth = min_reply_bandwidth(Plains),
             case lists:all(fun(R) -> R =:= 0 end, Rets) of
                 true ->
                     Entry = #{
@@ -715,6 +716,7 @@ finish_build(Build, Records, State) ->
                                 #{layer_key => LK, iv_key => IVK}
                              || #{layer_key := LK, iv_key := IVK} <- HopKeys
                             ],
+                        bandwidth => Bandwidth,
                         built_at => erlang:system_time(second)
                     },
                     FirstTunID = hd(maps:get(tunnel_ids, Build)),
@@ -864,4 +866,57 @@ first_rejected_hop(Rets) ->
     case lists:dropwhile(fun(R) -> R =:= 0 end, Rets) of
         [] -> 1;
         _ -> length(Rets) - length(lists:dropwhile(fun(R) -> R =:= 0 end, Rets)) + 1
+    end.
+
+%%%%%%% %%% Prop168: hop `b` figures from the reply records %%%%%%%
+
+%% min_reply_bandwidth/1 — the Prop168 `b` (KBps) reported by the hops' reply
+%% records, the minimum of the reported values: the tunnel is only as
+%% available as its narrowest reporting hop. `undefined` when no hop
+%% reported one.
+-spec min_reply_bandwidth([binary()]) -> non_neg_integer() | undefined.
+min_reply_bandwidth(Plains) ->
+    Values = [B || B <- [parse_reply_bandwidth(P) || P <- Plains], B =/= undefined],
+    case Values of
+        [] -> undefined;
+        _ -> lists:min(Values)
+    end.
+
+%% parse_reply_bandwidth/1 — the Prop168 `b` option (KBps, decimal string)
+%% from a hop's reply-record plaintext (202 bytes), or `undefined` when the
+%% hop replied without one. The Mapping sits at offset 0 of the plaintext
+%% ("0-x Tunnel Build Reply Options (Mapping)").
+-spec parse_reply_bandwidth(binary()) -> non_neg_integer() | undefined.
+parse_reply_bandwidth(<<MapSize:16/big, Pairs:MapSize/binary, _Pad/binary>>) when MapSize =< 201 ->
+    case parse_reply_mapping(Pairs, #{}) of
+        #{<<"b">> := Bin} -> reply_b(Bin);
+        _ -> undefined
+    end;
+parse_reply_bandwidth(_) ->
+    undefined.
+
+%% parse_reply_mapping/2 — the `k=v;` pair list of a reply-record Mapping;
+%% same pair format as `m:i2p_router_info:encode_mapping_pair/2`.
+-spec parse_reply_mapping(binary(), i2p_router_info:mapping()) -> i2p_router_info:mapping().
+parse_reply_mapping(<<>>, Acc) ->
+    Acc;
+parse_reply_mapping(
+    <<KeyLen:8, Key:KeyLen/binary, $=, ValLen:8, Val:ValLen/binary, $;, Rest/binary>>, Acc
+) ->
+    parse_reply_mapping(Rest, Acc#{Key => Val});
+parse_reply_mapping(_, _) ->
+    error(badarg).
+
+%% reply_b/1 — the `b` value as a non_neg_integer; `undefined` when it is
+%% not a well-formed decimal string. External input, so the one justified
+%% catch.
+-spec reply_b(binary()) -> non_neg_integer() | undefined.
+reply_b(Bin) ->
+    try
+        case binary_to_integer(Bin) of
+            B when B >= 0 -> B;
+            _ -> undefined
+        end
+    catch
+        _:_ -> undefined
     end.

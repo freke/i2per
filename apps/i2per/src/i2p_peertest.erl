@@ -29,7 +29,8 @@ Block = i2p_peertest:block(1, 0, 0, RouterHash, 2, Nonce, Timestamp, Port, Ip, S
     is_charlie_reject/1,
     is_reject/1,
     result/3,
-    observed_address/2
+    observed_address/2,
+    observed_endpoint/1
 ]).
 
 -export_type([address_type/0, result/0, reject/0, rung/0, reason/0]).
@@ -308,6 +309,36 @@ observed_address(Blocks, AddrType) ->
             byte_size(Ip) =:= ExpectedSize
         ->
             {ok, Ip, Port};
+        _ ->
+            none
+    end.
+
+-doc """
+The external endpoint named by an Address block (type 13), independent of the
+message that carried it.
+
+Peer tests call `f:observed_address/2` because the family under test is already
+known. Established-session Data packets — i2pd's path-challenge and
+path-response packets among them — carry the same block without a family hint,
+so the family is derived from the IP length here.
+
+Input: decoded SSU2 blocks. Output: `{ok, AddrType, IpBytes, Port}` when an
+Address block carries a usable endpoint; `none` when the block is absent,
+malformed, or uses a port below 1024. Publicness remains a peer-manager policy,
+not a codec decision.
+""".
+-spec observed_endpoint([i2p_ssu2:block()]) ->
+    {ok, address_type(), binary(), 1024..65535} | none.
+observed_endpoint(Blocks) ->
+    case lists:keyfind(address, 1, Blocks) of
+        {address, Port, Ip} when
+            is_integer(Port), Port >= 1024, Port =< 65535, is_binary(Ip)
+        ->
+            case byte_size(Ip) of
+                4 -> {ok, ipv4, Ip, Port};
+                16 -> {ok, ipv6, Ip, Port};
+                _ -> none
+            end;
         _ ->
             none
     end.
