@@ -21,12 +21,24 @@ CI refuses a tag that disagrees.
   (`i2p_tunnel:apply_build_reply/4`, Prop168 0.9.65); the creator records the
   minimum reported `b` in the outbound tunnel entry. (3) 0.9.68 tunnel
   testing: each established outbound tunnel receives a DeliveryStatus
-  through the tunnel every minute (`i2p_tunnel_srv:send_tunnel_test/2`),
-  receipts are matched by message ID and reported by the endpoint dispatcher,
-  and outstanding tests time out with new counters (`tunnel_tests_sent`,
-  `tunnel_tests_ok`, `tunnel_test_timeouts`). Client lookups for types 2-4
+  through the tunnel every minute; receipts are matched by message ID and
+  reported by the endpoint dispatcher, and outstanding tests time out with
+  counters (`tunnel_tests_sent`, `tunnel_tests_ok`, `tunnel_test_timeouts`).
+  An unanswered test marks its tunnel failed and retires it from the active
+  map (`tunnel_failed_outbound_timeout`). Client lookups for types 2-4
   (LS2 options in HostReply) and owner-side LS2 service records are not in
   this pass — see the WCENW5E ticket for the scope decision.
+
+- Tunnel bandwidth parameters, Prop168 (ticket THBTECT — the remaining
+  creator side of the "Tunnel bandwidth parameters" feature, API 0.9.65):
+  outbound tunnel builds now carry the build-options Mapping on the tunnel's
+  gateway record — the creator's capacity probe, `m`/`r` of 0 so the gateway
+  replies with its capacity (`b`). The gateway clamps its `b` reply to the
+  request's `l` limit ("only to IBGW"), and the creator-side builder
+  `i2p_tunnel:build_options/1` enforces the constraint `m <= r <= l` (`r`
+  clamped into range, `m > l` an error). The figure is recorded as before —
+  the outbound tunnel entry type now includes the `bandwidth` field the
+  creator fills in `i2p_tunnel_build:finish_build/3`.
 
 - A `published_private` smoke profile that publishes the (possibly private) host address with `ntcp2_published=true` and `allow_private_host=true`, mirroring i2pd's LAN behaviour, so an i2per router can receive tunnel build replies on a LAN/VPN instead of being introducer-only (#28JHW04). Selectable via `--profile published_private` in `scripts/live_smoke.escript`.
 

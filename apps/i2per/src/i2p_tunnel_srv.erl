@@ -44,6 +44,24 @@ The reply is delivered through that inbound gateway and activates the
 outbound tunnel when every ret code is zero. If a pool's inbound builds time
 out repeatedly, `m:i2p_tunnel_build` falls back to direct router delivery for
 its OTBRM so outbound builds are not starved while the reply path is broken.
+## 0.9.68 tunnel testing
+
+As of API version 0.9.68 (2026-02), routers may drop participating tunnels
+that have not received any traffic after the first two minutes, so tunnels
+are tested while they are alive. Every `?TUNNEL_TEST_INTERVAL_MS` the manager
+sends one DeliveryStatus (type 10) through each active outbound tunnel via
+`f:send_tunnel_test/3`; the DeliveryStatus is delivered into our inbound
+tunnels, and its arrival reports back through `f:dispatch_local_message/2`
+in `m:i2p_tunnel_relay`, which erases the outstanding entry and counts
+`tunnel_tests_ok`.
+
+An unanswered test within `?TUNNEL_TEST_TIMEOUT_MS` of its send is counted in
+`tunnel_test_timeouts`, and `f:mark_failed_tunnel/2` marks the tunnel it named
+as failed: it leaves the active map (so the pool tops it back up on the next
+tick when a pool is configured) and `{tunnel_failed, outbound, timeout}` is
+announced on the bus. A receipt that still arrives after the mark is a no-op —
+its entry is already gone.
+
 ## Transit tunnels (hop role)
 
 Incoming type-25 messages are processed with
@@ -252,8 +270,15 @@ tunnel-build acceptance (`none` = unlimited).
     build_bucket := i2p_token_bucket:bucket() | none | disabled,
     build_backoff => #{i2p_tunnel_build:pool() => i2p_tunnel_build:build_backoff()},
     %% Outstanding 0.9.68 tunnel-test DeliveryStatus receipts: message ID →
-    %% the test's send time, set by `f:send_tunnel_test/2`.
-    tunnel_tests => #{i2p_i2np:message_id() => #{sent_at => non_neg_integer()}},
+    %% the test's send time plus the tunnel it named (its map atom `tunnels`
+    %% or `exploratory`, and the tunnel ID), set by `f:send_tunnel_test/3`.
+    tunnel_tests => #{
+        i2p_i2np:message_id() => #{
+            sent_at := non_neg_integer(),
+            tunnel_id := 0..16#FFFFFFFF,
+            tunnel_map := tunnels | exploratory
+        }
+    },
     tunnel_test_ref => reference()
 }.
 
@@ -299,12 +324,17 @@ record, or our own hash with tunnel ID 0 for the direct reply fallback.
     pool := i2p_tunnel_build:pool()
 }.
 
--doc "An active outbound tunnel entry with per-hop data-layer keys.".
+-doc """
+An active outbound tunnel entry with per-hop data-layer keys and the minimum
+Prop168 `b` (KBps) reported by its hops, or `undefined` when no hop reported
+one.
+""".
 -type tunnel_entry() :: #{
     tunnel_ids := [0..16#FFFFFFFF],
     router_hashes := [i2p_crypto:hash()],
     layers := [i2p_tunnel:layer_keys()],
-    built_at := non_neg_integer()
+    built_at := non_neg_integer(),
+    bandwidth => non_neg_integer() | undefined
 }.
 
 -doc """
@@ -599,14 +629,24 @@ endpoint, `dispatch_local_message/2` reports `{tunnel_test_ok, MsgID}` and
 this entry is erased; the periodic `tunnel_test_tick` expires entries that
 get no receipt in time.
 
+The send runs in the manager itself: `f:inject/3` plays the outbound-gateway
+role in this process, the same role `f:send_via_outbound/3` plays for the
+singleton paths. A `gen_server:call` back into `i2p_tunnel_srv` from here
+would exit `calling_self` on the caller, and this handler runs on the
+manager's own message.
+
 Input: `TunnelID` — the outbound tunnel's first-hop receive ID (as returned
-by `f:pick_outbound/0`).
+by `f:pick_outbound/0`); `Map` — the state map the tunnel lives in
+(`tunnels` or `exploratory`), recorded on the entry so the timeout mark can
+retire it.
 
 Output: the updated state with the test registered in `tunnel_tests`, when a
 DeliveryStatus was sent and an inbound tunnel exists.
 """.
--spec send_tunnel_test(0..16#FFFFFFFF, tunnel_srv_state()) -> tunnel_srv_state().
-send_tunnel_test(TunnelID, #{inbound := Inbound, tunnel_tests := Tests} = State) ->
+-spec send_tunnel_test(
+    0..16#FFFFFFFF, tunnels | exploratory, tunnel_srv_state()
+) -> tunnel_srv_state().
+send_tunnel_test(TunnelID, Map, #{inbound := Inbound, tunnel_tests := Tests} = State) ->
     case maps:keys(Inbound) of
         [] ->
             State;
@@ -623,10 +663,17 @@ send_tunnel_test(TunnelID, #{inbound := Inbound, tunnel_tests := Tests} = State)
                     }
                 ),
             Delivery = {tunnel, maps:get(hash, maps:get(local, State)), InbTunID},
-            case send_via_outbound(TunnelID, Delivery, Wire) of
+            case
+                send_over(injection_for(TunnelID, find_outbound(State, TunnelID)), Delivery, Wire)
+            of
                 ok ->
                     i2p_counters:add(tunnel_tests_sent, 1),
-                    State#{tunnel_tests := maps:put(TestID, #{sent_at => NowMs}, Tests)};
+                    Entry = #{
+                        sent_at => NowMs,
+                        tunnel_id => TunnelID,
+                        tunnel_map => Map
+                    },
+                    State#{tunnel_tests := maps:put(TestID, Entry, Tests)};
                 error ->
                     State
             end
@@ -865,14 +912,28 @@ handle_info(tunnel_test_tick, State) ->
         maps:keys(Expired)
     ),
     State1 = State#{tunnel_tests := Pending},
+    %% Mark the failed tunnels before re-testing: a tunnel the last test
+    %% could not reach is retired, not re-sent on the tick that retires it.
     State2 =
         maps:fold(
-            fun(TunID, _Entry, Acc) -> send_tunnel_test(TunID, Acc) end,
+            fun(_TestID, Entry, Acc) -> mark_failed_tunnel(Entry, Acc) end,
             State1,
-            maps:merge(maps:get(tunnels, State, #{}), maps:get(exploratory, State, #{}))
+            Expired
+        ),
+    State3 =
+        maps:fold(
+            fun(TunID, _Entry, Acc) -> send_tunnel_test(TunID, tunnels, Acc) end,
+            State2,
+            maps:get(tunnels, State2, #{})
+        ),
+    State4 =
+        maps:fold(
+            fun(TunID, _Entry, Acc) -> send_tunnel_test(TunID, exploratory, Acc) end,
+            State3,
+            maps:get(exploratory, State2, #{})
         ),
     Ref = erlang:send_after(?TUNNEL_TEST_INTERVAL_MS, self(), tunnel_test_tick),
-    {noreply, State2#{tunnel_test_ref := Ref}};
+    {noreply, State4#{tunnel_test_ref := Ref}};
 handle_info(pool_tick, State) ->
     erlang:send_after(?POOL_TICK_MS, self(), pool_tick),
     {noreply, i2p_tunnel_publish:do_pool_tick(State)};
@@ -910,6 +971,25 @@ find_timed_out(MsgID, Pending, PendingIn) ->
                     error
             end
     end.
+
+%% mark_failed_tunnel/2 — the 0.9.68 mark: an unanswered tunnel test means
+%% the tunnel it named is not answering, and the `TunnelPool::TestTunnels`
+%% model applies — the tunnel leaves the active map and the outcome is
+%% announced for operators (`{tunnel_failed, outbound, timeout}` on the bus
+%% and the `tunnels_failed_outbound_timeout` counter, both via
+%% `f:i2p_tunnel_outcome:failed/2`).
+%%
+%% i2pd also creates a replacement when it erased the last outbound tunnel;
+%% i2per has no automatic build except through the pool tick, so the mark
+%% retires the tunnel and the sweep's lifetime rule continues from there.
+%% A receipt that still arrives after the mark is a no-op: its entry is gone.
+-spec mark_failed_tunnel(map(), tunnel_srv_state()) -> tunnel_srv_state().
+mark_failed_tunnel(#{tunnel_id := TunID, tunnel_map := Map}, State) ->
+    ok = i2p_tunnel_outcome:failed(outbound, timeout),
+    Tunnels = maps:get(Map, State, #{}),
+    State#{Map := maps:remove(TunID, Tunnels)};
+mark_failed_tunnel(_Entry, State) ->
+    State.
 
 %% fallback_pick/2 — pick from the preferred tunnel map, or the fallback map
 %% when the preferred one is empty (lookup pool preference).

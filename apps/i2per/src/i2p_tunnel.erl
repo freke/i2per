@@ -61,6 +61,7 @@ Wire = i2p_tunnel:encrypt_layer(Frame0, LayerKeys, IVKey),
 
 -export([
     build_request_record/4,
+    build_options/1,
     parse_build_options/1,
     process_short_tunnel_build/4,
     apply_build_reply/4,
@@ -298,15 +299,37 @@ reply_own_plain(ReqOpts, AvailableBw, RetCode) ->
 %% bandwidth_reply_mapping/2 — the Prop168 `b` reply option ("bandwidth
 %% available for this tunnel", a KBps decimal string), or an empty Mapping
 %% when the request did not specify `m` or `r` ("The participating router
-%% should include this if either 'm' or 'r' was specified").
+%% should include this if either 'm' or 'r' was specified"). When the request
+%% also carried the limit `l` (a ceiling on the bandwidth the tunnel may
+%% draw, "only to IBGW"), the offered figure is capped at it.
 -spec bandwidth_reply_mapping(i2p_router_info:mapping(), non_neg_integer()) -> binary().
 bandwidth_reply_mapping(ReqOpts, AvailableBw) ->
     case maps:get(<<"m">>, ReqOpts, maps:get(<<"r">>, ReqOpts, undefined)) of
         undefined ->
             <<0:16>>;
         _ ->
-            i2p_router_info:encode_mapping(#{<<"b">> => integer_to_binary(AvailableBw)})
+            Bw =
+                case bandwidth_limit(maps:get(<<"l">>, ReqOpts, undefined)) of
+                    undefined -> AvailableBw;
+                    Limit -> min(AvailableBw, Limit)
+                end,
+            i2p_router_info:encode_mapping(#{<<"b">> => integer_to_binary(Bw)})
     end.
+
+%% bandwidth_limit/1 — the request's Prop168 `l` as a non_neg_integer, or
+%% `undefined` when the request carried no well-formed limit (a malformed
+%% one means the gateway ignores the limit rather than the reply). External
+%% input, so the one justified try/catch.
+-spec bandwidth_limit(term()) -> non_neg_integer() | undefined.
+bandwidth_limit(Limit) when is_binary(Limit) ->
+    try binary_to_integer(Limit) of
+        L when is_integer(L), L >= 0 -> L;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end;
+bandwidth_limit(_) ->
+    undefined.
 
 -doc """
 Process an OTBRM reply message (creator side).
@@ -697,6 +720,49 @@ decode_record(Plain, Ck1, Index, Hf, OurIdHash) ->
     end.
 
 %%%%%%% %%% Build Options (Prop168) %%%%%%%
+
+%% build_options/1 — the Prop168 creator-side build-options Mapping, in the
+%% wire form `i2p_tunnel:build_request_record/4`'s `options` field wants.
+%%
+%% Input: `#{m := MB, r := RB}` or `#{m := MB, r := RB, l := LB}` — the
+%% creator's demand: `m` the minimum bandwidth (KBps), `r` the requested,
+%% `l` the limit the tunnel must not exceed ("only to IBGW" — the gateway
+%% record the options travel on). The constraint `m <= r <= l` holds in the
+%% output: `r` is clamped into range and `m > l` is an error, because no
+%% output could satisfy the constraint.
+-spec build_options(
+    #{m := non_neg_integer(), r := non_neg_integer()}
+    | #{
+        m := non_neg_integer(), r := non_neg_integer(), l := non_neg_integer()
+    }
+) -> binary().
+build_options(Opts) ->
+    M = build_options_value(maps:get(m, Opts)),
+    R = build_options_value(maps:get(r, Opts)),
+    Map =
+        case maps:find(l, Opts) of
+            {ok, RawL} ->
+                L = build_options_value(RawL),
+                case M > L of
+                    true ->
+                        error(badarg);
+                    false ->
+                        #{
+                            <<"m">> => integer_to_binary(M),
+                            <<"r">> => integer_to_binary(max(M, min(R, L))),
+                            <<"l">> => integer_to_binary(L)
+                        }
+                end;
+            error ->
+                #{<<"m">> => integer_to_binary(M), <<"r">> => integer_to_binary(max(M, R))}
+        end,
+    i2p_router_info:encode_mapping(Map).
+
+%% build_options_value/1 — a demand figure as a non_neg_integer, or
+%% `error(badarg)` on anything else.
+-spec build_options_value(non_neg_integer()) -> non_neg_integer().
+build_options_value(V) when is_integer(V), V >= 0 -> V;
+build_options_value(_) -> error(badarg).
 
 -doc """
 The Mapping of build options at offset 56 of a request-record plaintext

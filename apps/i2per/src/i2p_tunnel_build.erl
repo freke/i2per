@@ -72,6 +72,7 @@ existing callers are unaffected.
     do_build_inbound/1,
     do_build_inbound/2,
     do_build_inbound/3,
+    build_plaintext_records/6,
     handle_otbrm/2,
     handle_returned_stb/2,
     generate_tunnel_id_base/0,
@@ -663,6 +664,17 @@ extract_hop_descs(Hashes) ->
         Hashes
     ).
 
+-doc """
+The creator's plaintext tunnel-request records for an outbound tunnel of
+`Len` remote hops: `TunnelIds` the tunnel's receive IDs, `HopHashes` the
+hashes of the hops in tunnel order, `ReplyHash`/`ReplyTunID` the reply
+address the endpoint record names, and `MsgID` the build message ID.
+
+The tunnel's gateway record (the first, `I = 0`) carries the Prop168
+build-options Mapping from `i2p_tunnel:build_options/1` — the creator's
+capacity probe, so gateways reply with their capacity (`b`) and the
+creator records the minimum reported value in the tunnel entry.
+""".
 -spec build_plaintext_records(
     [0..16#FFFFFFFF],
     [i2p_crypto:hash()],
@@ -680,16 +692,32 @@ build_plaintext_records(TunnelIds, HopHashes, ReplyHash, ReplyTunID, Len, MsgID)
     lists:map(
         fun({I, {RecvID, _Hash}}) ->
             IsEndpoint = (I =:= Len - 1),
+            %% The gateway record carries the Prop168 build options: the
+            %% creator's capacity probe — `m` and `r` of 0, the tunnel asks
+            %% gateways for their capacity (see the "Build Request Options"
+            %% rule: "The participating router should include this if either
+            %% 'm' or 'r' was specified") — so gateways reply with their
+            %% `b` bandwidth figure and the creator records the minimum
+            %% reported value in the tunnel entry.
+            Opts =
+                case I of
+                    0 ->
+                        #{options => i2p_tunnel:build_options(#{m => 0, r => 0})};
+                    _ ->
+                        #{}
+                end,
             case IsEndpoint of
                 true ->
-                    i2p_tunnel:build_request_record(RecvID, ReplyTunID, ReplyHash, #{
-                        endpoint => true,
-                        msg_id => MsgID
-                    });
+                    i2p_tunnel:build_request_record(
+                        RecvID,
+                        ReplyTunID,
+                        ReplyHash,
+                        Opts#{endpoint => true, msg_id => MsgID}
+                    );
                 false ->
                     NextID = lists:nth(I + 2, TunnelIds),
                     NextHash = lists:nth(I + 2, HopHashes),
-                    i2p_tunnel:build_request_record(RecvID, NextID, NextHash, #{})
+                    i2p_tunnel:build_request_record(RecvID, NextID, NextHash, Opts)
             end
         end,
         lists:zip(lists:seq(0, Len - 1), lists:zip(TunnelIds, HopHashes))

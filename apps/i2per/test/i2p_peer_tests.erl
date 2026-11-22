@@ -556,3 +556,86 @@ msg() ->
 
 from() ->
     {self(), make_ref()}.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%% The 0.9.46 ECIESFlag on direct replies — the requester's receive path.
+%%
+%% `send_db_lookup/6` asks an ECIES peer (router.version ≥ 0.9.46) for an
+%% encrypted reply and registers the reply keys; `db_lookup_reply_unwrap/2`
+%% must open the incoming garlic for the leading 8-byte tag only, and
+%% `handle_db_lookup_reply/4` must dispatch the unwrapped DatabaseStore or
+%% DatabaseSearchReply to the same handlers as a plain answer, forwarding
+%% everything else to the tunnel manager.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+ecies_reply_table_roundtrip_test() ->
+    Key = crypto:strong_rand_bytes(32),
+    Tag = crypto:strong_rand_bytes(8),
+    Clove = #{
+        delivery => local,
+        type => 1,
+        msg_id => crypto:strong_rand_bytes(4),
+        expiration => 1800000000,
+        data => mk_hash()
+    },
+    Msg = i2p_garlic:wrap_existing_session([Clove], Key, Tag),
+    State = i2p_peer:register_pending_reply(#{reply_key => Key, reply_tag => Tag}, base_state()),
+    {ok, Cloves, State1} = i2p_peer:db_lookup_reply_unwrap(maps:get(body, Msg), State),
+    ?assertEqual([Clove], Cloves),
+    %% The tag is spent: the same frame opens a second time no.
+    ?assertEqual(error, i2p_peer:db_lookup_reply_unwrap(maps:get(body, Msg), State1)),
+    ?assertEqual(#{}, maps:get(pending_ecies_replies, State1)).
+
+ecies_reply_unwrap_requires_registration_test() ->
+    Msg =
+        i2p_garlic:wrap_existing_session(
+            [mk_ecies_clove()], crypto:strong_rand_bytes(32), crypto:strong_rand_bytes(8)
+        ),
+    ?assertEqual(error, i2p_peer:db_lookup_reply_unwrap(maps:get(body, Msg), base_state())).
+
+ecies_reply_unwrap_rejects_short_garlic_test() ->
+    ?assertEqual(error, i2p_peer:db_lookup_reply_unwrap(<<0, 0>>, base_state())).
+
+ecies_reply_prunes_expired_entries_test() ->
+    Key = crypto:strong_rand_bytes(32),
+    Tag = crypto:strong_rand_bytes(8),
+    Stale = maps:put(pending_ecies_replies, #{Tag => #{key => Key, ts => 0}}, base_state()),
+    Other = #{reply_key => Key, reply_tag => crypto:strong_rand_bytes(8)},
+    State = i2p_peer:register_pending_reply(Other, Stale),
+    Msg = i2p_garlic:wrap_existing_session([mk_ecies_clove()], Key, Tag),
+    ?assertEqual(error, i2p_peer:db_lookup_reply_unwrap(maps:get(body, Msg), State)).
+
+pending_reply_table_stays_bounded_test() ->
+    {_Tags, State} =
+        lists:foldl(
+            fun(_I, {_Tags, S}) ->
+                Keys = #{
+                    reply_key => crypto:strong_rand_bytes(32),
+                    reply_tag => crypto:strong_rand_bytes(8)
+                },
+                {[], i2p_peer:register_pending_reply(Keys, S)}
+            end,
+            {[], base_state()},
+            lists:seq(1, 400)
+        ),
+    ?assert(maps:size(maps:get(pending_ecies_replies, State)) =< 128).
+
+handle_db_lookup_reply_forwards_foreign_garlic_test() ->
+    Msg =
+        i2p_garlic:wrap_existing_session(
+            [mk_ecies_clove()], crypto:strong_rand_bytes(32), crypto:strong_rand_bytes(8)
+        ),
+    State = base_state(),
+    ?assertEqual(State, i2p_peer:handle_db_lookup_reply(self(), ntcp2, Msg, State)).
+
+%% The fixture clove for the wrap fixtures above: the DatabaseStore that
+%% answers a lookup has `type := 1`; the `local` delivery is what the
+%% i2p_garlic_tests wrap fixtures use.
+mk_ecies_clove() ->
+    #{
+        delivery => local,
+        type => 1,
+        msg_id => crypto:strong_rand_bytes(4),
+        expiration => 1800000000,
+        data => mk_hash()
+    }.

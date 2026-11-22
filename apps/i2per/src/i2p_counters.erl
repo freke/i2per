@@ -383,7 +383,7 @@ counters() ->
         %% %%%%% Tunnel manager: 0.9.68 tunnel testing %%%%%
         %%
         %% One DeliveryStatus per established outbound tunnel per minute
-        %% (`f:send_tunnel_test/2`); `ok` counts the receipts that matched an
+        %% (`f:send_tunnel_test/3`); `ok` counts the receipts that matched an
         %% outstanding test, `timeouts` the receipts that never came back.
         %% `sent` vs. `ok` is the difference: sends without a receipt within
         %% the timeout, so `sent - ok` grows exactly when a path looks broken

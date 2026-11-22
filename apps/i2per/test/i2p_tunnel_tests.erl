@@ -402,3 +402,80 @@ apply_build_reply_no_bandwidth_when_no_m_or_r_test() ->
     ?assertEqual(<<0:16>>, binary:part(Plain, 0, 2)),
     ?assertEqual(0, binary:at(Plain, 201)),
     ?assertEqual(202, byte_size(Plain)).
+
+%%%%%%%%% Prop168: creator-side options emission (build_options/1) %%%%%%%%%
+
+build_options_emits_m_r_and_l_test() ->
+    ?assertEqual(
+        #{<<"m">> => <<"10">>, <<"r">> => <<"42">>, <<"l">> => <<"50">>},
+        i2p_tunnel:parse_build_options(i2p_tunnel:build_options(#{m => 10, r => 42, l => 50}))
+    ).
+
+build_options_clamps_r_to_l_test() ->
+    %% The constraint is m <= r <= l: 42 over the limit 12 comes back as
+    %% r = 12 = l.
+    ?assertEqual(
+        #{<<"m">> => <<"10">>, <<"r">> => <<"12">>, <<"l">> => <<"12">>},
+        i2p_tunnel:parse_build_options(i2p_tunnel:build_options(#{m => 10, r => 42, l => 12}))
+    ).
+
+build_options_raises_r_to_m_test() ->
+    %% Without l the constraint is m <= r: 3 below the minimum 10 comes
+    %% back as r = 10.
+    ?assertEqual(
+        #{<<"m">> => <<"10">>, <<"r">> => <<"10">>, <<"l">> => <<"50">>},
+        i2p_tunnel:parse_build_options(i2p_tunnel:build_options(#{m => 10, r => 3, l => 50}))
+    ).
+
+build_options_rejects_unsatisfiable_constraint_test() ->
+    %% m > l is unsatisfiable — no output exists that satisfies m <= r <= l.
+    ?assertError(badarg, i2p_tunnel:build_options(#{m => 20, r => 5, l => 10})).
+
+build_options_without_l_test() ->
+    ?assertEqual(
+        #{<<"m">> => <<"5">>, <<"r">> => <<"7">>},
+        i2p_tunnel:parse_build_options(i2p_tunnel:build_options(#{m => 5, r => 7}))
+    ).
+
+build_options_capacity_probe_test() ->
+    %% The creator's zero/zero probe: both set to 0, no limit. The gateway's
+    %% `b` reply then carries the capacity (see the `apply_build_reply_*`
+    %% cases above).
+    ?assertEqual(
+        #{<<"m">> => <<"0">>, <<"r">> => <<"0">>},
+        i2p_tunnel:parse_build_options(i2p_tunnel:build_options(#{m => 0, r => 0}))
+    ).
+
+%%%%%%%%% Prop168: the gateway clamps its `b` reply to the request limit %%%%%%%%%
+
+apply_build_reply_clamps_b_to_the_limit_test() ->
+    %% Request carried m=10 and l=5, so the reply is capped at the limit:
+    %% `encode_mapping(#{<<"b">> => <<"5">>})` = `6:16, 1, $b, $=, 1, $5, $;`.
+    RK = crypto:strong_rand_bytes(32),
+    Hf = crypto:strong_rand_bytes(32),
+    HopInfo = #{
+        record_index => 0,
+        reply_key => RK,
+        noise_h => Hf,
+        request_options => #{<<"m">> => <<"10">>, <<"l">> => <<"5">>}
+    },
+    [Own | _] =
+        i2p_tunnel:apply_build_reply(HopInfo, 0, [crypto:strong_rand_bytes(218)], 42),
+    {ok, Plain} = i2p_ecies:decrypt_reply_record(RK, Own, Hf, 0),
+    ?assertMatch(<<6:16, 1, $b, $=, 1, $5, $;>>, binary:part(Plain, 0, 8)).
+
+apply_build_reply_b_within_the_limit_test() ->
+    %% m=10, l=50, AvailableBw=42: the limit does not bind, so the reply
+    %% carries the available bandwidth as before.
+    RK = crypto:strong_rand_bytes(32),
+    Hf = crypto:strong_rand_bytes(32),
+    HopInfo = #{
+        record_index => 0,
+        reply_key => RK,
+        noise_h => Hf,
+        request_options => #{<<"m">> => <<"10">>, <<"l">> => <<"50">>}
+    },
+    [Own | _] =
+        i2p_tunnel:apply_build_reply(HopInfo, 0, [crypto:strong_rand_bytes(218)], 42),
+    {ok, Plain} = i2p_ecies:decrypt_reply_record(RK, Own, Hf, 0),
+    ?assertMatch(<<7:16, 1, $b, $=, 2, $4, $2, $;>>, binary:part(Plain, 0, 9)).

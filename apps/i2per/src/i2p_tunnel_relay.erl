@@ -596,9 +596,10 @@ dispatch_local_message(StdMsg, State) ->
     end.
 
 %% notify_tunnel_test_ok/2 — hand a DeliveryStatus receipt to the tunnel
-%% manager: `{tunnel_test_ok, MsgID}` for a 0.9.68 test this router sent
-%% through one of its outbound tunnels. The tunnel manager is the optional
-%% owner of outstanding tests; standalone tunnel servers run without it.
+%% manager: `gen_server:cast(i2p_tunnel_srv, {tunnel_test_ok, MsgID})` for a
+%% 0.9.68 test this router sent through one of its outbound tunnels. The
+%% tunnel manager is the optional owner of outstanding tests; standalone
+%% tunnel servers run without it.
 -spec notify_tunnel_test_ok(i2p_i2np:message_id(), i2p_tunnel_srv:tunnel_srv_state()) ->
     i2p_tunnel_srv:tunnel_srv_state().
 notify_tunnel_test_ok(MsgID, State) ->
@@ -606,7 +607,10 @@ notify_tunnel_test_ok(MsgID, State) ->
         undefined ->
             State;
         Pid ->
-            Pid ! {tunnel_test_ok, MsgID},
+            %% A cast, not a raw send: gen_server delivers raw sends to
+            %% `handle_info`, and the manager's receipt handler for this
+            %% message is `handle_cast({tunnel_test_ok, MsgID})`.
+            gen_server:cast(Pid, {tunnel_test_ok, MsgID}),
             State
     end.
 

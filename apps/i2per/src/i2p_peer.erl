@@ -121,6 +121,9 @@ i2p_peer:stop().
     status/0,
     dialed/0,
     router_hash/0,
+    register_pending_reply/2,
+    db_lookup_reply_unwrap/2,
+    handle_db_lookup_reply/4,
     stop/0
 ]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
@@ -210,6 +213,13 @@ i2p_peer:stop().
 %% structurally blind to a rebinding NAT changing our reachability with no new
 %% connection. App env `peertest_interval_ms` overrides.
 -define(PEERTEST_INTERVAL_MS, 900000).
+
+%% The 0.9.46 pending-ECIES-reply table: how long a reply tag stays valid,
+%% and the cap on the table. A reply that never arrives is dropped on the
+%% next registration; the cap drops the oldest entries when lookups outpace
+%% replies under a flaky path.
+-define(ECIES_REPLY_TTL_MS, 60_000).
+-define(ECIES_REPLY_MAX, 128).
 
 -doc """
 The router's local identity keys, shared between the managers. Carried by the
@@ -503,6 +513,7 @@ init([Local, Seeds]) ->
         inbound => #{},
         pending => #{},
         pending_sends => #{},
+        pending_ecies_replies => #{},
         our_hash => i2p_router_info:hash(maps:get(ri, Local)),
         refresh_ref => RefreshRef,
         discovery_kick_ref => KickRef,
@@ -552,10 +563,11 @@ handle_cast({lookup, PeerHash, LookupType}, State) ->
             {ok, PeerState} = peer_state(PeerHash, State),
             ConnPid = maps:get(conn, PeerState),
             Transport = maps:get(transport, PeerState, ntcp2),
-            send_db_lookup(
-                ConnPid, Transport, maps:get(our_hash, State), PeerHash, LookupType, State
-            ),
-            {noreply, State};
+            {ok, State1} =
+                send_db_lookup(
+                    ConnPid, Transport, maps:get(our_hash, State), PeerHash, LookupType, State
+                ),
+            {noreply, State1};
         _ ->
             State1 = enqueue_lookup(PeerHash, LookupType, State),
             {noreply, maybe_connect(PeerHash, State1)}
@@ -2174,8 +2186,9 @@ handle_block(ConnPid, Transport, #{type := 3, data := Data}, State) ->
             handle_db_search_reply(ConnPid, Transport, Body, State);
         {ok, #{type := 10}} ->
             State;
+        {ok, #{type := 11} = Msg} ->
+            handle_db_lookup_reply(ConnPid, Transport, Msg, State);
         {ok, #{type := Type} = Msg} when
-            Type =:= 11;
             Type =:= 18;
             Type =:= 19;
             Type =:= 25;
@@ -2654,13 +2667,15 @@ handle_db_search_reply(ConnPid, Transport, Body, State) ->
     case i2p_i2np:decode_db_search_reply(Body) of
         {ok, #{peers := PeerHashes}} ->
             FromHash = maps:get(our_hash, State),
-            lists:foreach(
-                fun(PeerHash) ->
-                    send_db_lookup(ConnPid, Transport, FromHash, PeerHash, routerinfo, State)
+            lists:foldl(
+                fun(PeerHash, S) ->
+                    {ok, S1} =
+                        send_db_lookup(ConnPid, Transport, FromHash, PeerHash, routerinfo, S),
+                    S1
                 end,
+                State,
                 PeerHashes
-            ),
-            State;
+            );
         error ->
             State
     end.
@@ -2670,9 +2685,12 @@ Send one DatabaseLookup to a peer over its connection.
 
 When the target router's published `router.version` is 0.9.46 or newer, the
 lookup carries the ECIESFlag (0.9.46+) with freshly generated reply keys
-(`t:i2p_i2np:db_lookup_ecies/0`); otherwise the reply is left unencrypted, per
-the spec's "must only be set when sending to routers with version 0.9.46 or
-higher".
+(`t:i2p_i2np:db_lookup_ecies/0`), and the pair is registered in the pending
+table for `f:db_lookup_reply_unwrap/2` — otherwise the reply is left
+unencrypted, per the spec's "must only be set when sending to routers with
+version 0.9.46 or higher".
+
+Output: `{ok, State}` — the send plus the registration in one.
 """.
 -spec send_db_lookup(
     pid(),
@@ -2680,8 +2698,8 @@ higher".
     i2p_crypto:hash(),
     i2p_crypto:hash(),
     i2p_i2np:lookup_type(),
-    term()
-) -> ok.
+    map()
+) -> {ok, map()}.
 send_db_lookup(ConnPid, Transport, FromHash, Key, LookupType, State) ->
     Flags = lookup_type_to_flag(LookupType),
     LookupKey =
@@ -2689,19 +2707,23 @@ send_db_lookup(ConnPid, Transport, FromHash, Key, LookupType, State) ->
             exploratory -> FromHash;
             _ -> Key
         end,
-    Msg =
+    {Msg, EciesKeys} =
         case conn_peer_hash(ConnPid, State) of
             {PeerHash, _} ->
                 case ecies_reply_keys(PeerHash) of
                     undefined ->
-                        i2p_i2np:db_lookup(LookupKey, FromHash, Flags, []);
-                    EciesKeys ->
-                        i2p_i2np:db_lookup_ecies(LookupKey, FromHash, Flags, [], EciesKeys)
+                        {i2p_i2np:db_lookup(LookupKey, FromHash, Flags, []), undefined};
+                    Keys ->
+                        {
+                            i2p_i2np:db_lookup_ecies(LookupKey, FromHash, Flags, [], Keys),
+                            Keys
+                        }
                 end;
             not_found ->
-                i2p_i2np:db_lookup(LookupKey, FromHash, Flags, [])
+                {i2p_i2np:db_lookup(LookupKey, FromHash, Flags, []), undefined}
         end,
-    send_i2np(ConnPid, Transport, Msg).
+    send_i2np(ConnPid, Transport, Msg),
+    {ok, register_pending_reply(EciesKeys, State)}.
 
 %% `t:i2p_i2np:db_lookup_ecies/0` for lookups sent to a peer with router.version
 %% >= 0.9.46, else `undefined`. A fresh pair of ECIES reply keys per lookup
@@ -2721,6 +2743,109 @@ ecies_reply_keys(PeerHash) ->
             end;
         not_found ->
             undefined
+    end.
+
+%%%%%%% The 0.9.46 ECIESFlag on direct replies: the requester's receive path %%%%%%%
+
+-doc """
+Record the reply keys of a DatabaseLookup sent with the 0.9.46 ECIESFlag.
+
+Input: `Keys` — `t:i2p_i2np:db_lookup_ecies/0` for a lookup that set the
+flag, `undefined` for one that did not; `State` — the manager state.
+Output: the state with the (tag → key) pair added to the pending-reply
+table, or unchanged for `undefined`.
+""".
+-spec register_pending_reply(i2p_i2np:db_lookup_ecies() | undefined, map()) -> map().
+register_pending_reply(undefined, State) ->
+    State;
+register_pending_reply(#{reply_key := Key, reply_tag := Tag}, State) ->
+    Now = erlang:system_time(millisecond),
+    Table = maps:get(pending_ecies_replies, State, #{}),
+    maps:put(
+        pending_ecies_replies,
+        maps:put(Tag, #{key => Key, ts => Now}, prune_pending_replies(Table, Now)),
+        State
+    ).
+
+%% `prune_pending_replies/2` — drop entries past `?ECIES_REPLY_TTL_MS`, then
+%% the oldest beyond `?ECIES_REPLY_MAX`: lookups outpace replies under a
+%% flaky path, so the table must not grow without bound.
+-spec prune_pending_replies(map(), integer()) -> map().
+prune_pending_replies(Table, Now) ->
+    Pruned = maps:filter(fun(_Tag, #{ts := Ts}) -> Now - Ts < ?ECIES_REPLY_TTL_MS end, Table),
+    case maps:size(Pruned) >= ?ECIES_REPLY_MAX of
+        true ->
+            [{_Ts, Oldest} | _] = lists:sort([
+                {maps:get(ts, V), T}
+             || {T, V} <- maps:to_list(Pruned)
+            ]),
+            maps:remove(Oldest, Pruned);
+        false ->
+            Pruned
+    end.
+
+-doc """
+Open an incoming Garlic body as the encrypted reply to one of our lookups.
+
+Input: `GarlicBody` — the I2NP body of the incoming type-11 message (the
+`length(4) ‖ data` form of `i2p_i2np:garlic/1`); `State` — the manager state.
+Output: `{ok, Cloves, State1}` — the decoded clove set and the state with the
+reply tag spent — or `error` when the leading tag is not one we are waiting
+on or the frame does not open.
+""".
+-spec db_lookup_reply_unwrap(binary(), map()) -> {ok, [i2p_garlic:clove()], map()} | error.
+db_lookup_reply_unwrap(GarlicBody, State) ->
+    case i2p_i2np:decode_garlic(GarlicBody) of
+        {ok, #{data := Encrypted}} ->
+            case Encrypted of
+                <<Tag:8/binary, _/binary>> ->
+                    Table = maps:get(pending_ecies_replies, State, #{}),
+                    case maps:find(Tag, Table) of
+                        {ok, #{key := ReplyKey}} ->
+                            case i2p_garlic:unwrap_existing_session(Encrypted, ReplyKey, Tag) of
+                                {ok, Blocks} ->
+                                    {ok, i2p_garlic:extract_cloves(Blocks),
+                                        maps:put(
+                                            pending_ecies_replies, maps:remove(Tag, Table), State
+                                        )};
+                                error ->
+                                    error
+                            end;
+                        error ->
+                            error
+                    end;
+                _ ->
+                    error
+            end;
+        error ->
+            error
+    end.
+
+-doc """
+Dispatch an incoming Garlic message as the reply to one of our lookups.
+
+The requester side of the 0.9.46 ECIESFlag: when the frame opens, the
+wrapped DatabaseStore or DatabaseSearchReply rides the same paths as a
+direct answer — `f:handle_db_store/4` and `f:handle_db_search_reply/4`.
+Garlic that is not such a reply (the tag is not ours, or the frame does not
+open) goes to the tunnel manager as before.
+""".
+-spec handle_db_lookup_reply(pid(), ntcp2 | ssu2, i2p_i2np:i2np_message(), map()) -> map().
+handle_db_lookup_reply(ConnPid, Transport, Msg, State) ->
+    case db_lookup_reply_unwrap(maps:get(body, Msg), State) of
+        {ok, Cloves, State1} ->
+            case Cloves of
+                [#{type := 1, msg_id := MsgID, data := Body} | _] ->
+                    handle_db_store(ConnPid, MsgID, Body, State1);
+                [#{type := 3, data := Body} | _] ->
+                    handle_db_search_reply(ConnPid, Transport, Body, State1);
+                _ ->
+                    forward_to_tunnel(ConnPid, Msg, State),
+                    State
+            end;
+        error ->
+            forward_to_tunnel(ConnPid, Msg, State),
+            State
     end.
 
 lookup_type_to_flag(any) -> i2p_i2np:lookup_type_any();
@@ -3149,13 +3274,17 @@ send_pending(ConnPid, Transport, PeerHash, State) ->
     case maps:find(PeerHash, maps:get(pending, State)) of
         {ok, LookupTypes} ->
             FromHash = maps:get(our_hash, State),
-            lists:foreach(
-                fun(LookupType) ->
-                    send_db_lookup(ConnPid, Transport, FromHash, PeerHash, LookupType, State)
-                end,
-                LookupTypes
-            ),
-            State#{pending := maps:remove(PeerHash, maps:get(pending, State))};
+            State1 =
+                lists:foldl(
+                    fun(LookupType, S) ->
+                        {ok, S1} =
+                            send_db_lookup(ConnPid, Transport, FromHash, PeerHash, LookupType, S),
+                        S1
+                    end,
+                    State,
+                    LookupTypes
+                ),
+            State1#{pending := maps:remove(PeerHash, maps:get(pending, State))};
         error ->
             State
     end.

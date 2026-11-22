@@ -65,7 +65,10 @@
     pending_publication_is_announced_once/1,
     publish_retries_on_pool_tick/1,
     publish_without_options_prefers_default_length/1,
-    publish_prefers_demanded_length/1
+    publish_prefers_demanded_length/1,
+    tunnel_test_timeout_marks_tunnel_failed/1,
+    tunnel_test_receipt_erases_outstanding_test/1,
+    tunnel_test_within_timeout_resends_and_records_identity/1
 ]).
 
 -include_lib("eunit/include/eunit.hrl").
@@ -127,7 +130,10 @@ all() ->
         pending_publication_is_announced_once,
         publish_retries_on_pool_tick,
         publish_without_options_prefers_default_length,
-        publish_prefers_demanded_length
+        publish_prefers_demanded_length,
+        tunnel_test_timeout_marks_tunnel_failed,
+        tunnel_test_receipt_erases_outstanding_test,
+        tunnel_test_within_timeout_resends_and_records_identity
     ].
 
 init_per_testcase(_Case, Config) ->
@@ -527,6 +533,88 @@ tunnel_counters() ->
         [K || K <- maps:keys(Snap), lists:prefix("tunnels_", atom_to_list(K))],
         Snap
     ).
+
+%%%%%%%%%%%%%%%%%% 0.9.68 tunnel testing: the timeout mark %%%%%%%%%%%%%%%%%%
+
+%% An unanswered tunnel test: the tick retires the tunnel it named and
+%% announces the failure — the `TunnelPool::TestTunnels` model, where an
+%% unanswered test marks the tunnel and the pool erases it.
+tunnel_test_timeout_marks_tunnel_failed(_Config) ->
+    {Pid, _Local} = start_tunnel_srv(make_router()),
+    try
+        ok = inject_outbound_entry(700, entry(700, 2)),
+        ok = inject_inbound_entry(800, entry(800, 3)),
+        TestID = inject_test(700, erlang:system_time(millisecond) - 91_000),
+        #{tunnel_tests := BeforeTests} = sys:get_state(i2p_tunnel_srv),
+        ?assert(maps:is_key(TestID, BeforeTests)),
+        Before = i2p_counters:snapshot(),
+        Events =
+            with_events(
+                fun() ->
+                    i2p_tunnel_srv ! tunnel_test_tick,
+                    %% `status()` from this sender is processed after the tick,
+                    %% so it orders the assertions below against the tick.
+                    _ = i2p_tunnel_srv:status()
+                end
+            ),
+        #{tunnels := Tunnels} = i2p_tunnel_srv:status(),
+        #{tunnel_tests := Tests} = sys:get_state(i2p_tunnel_srv),
+        ?assertNot(maps:is_key(700, Tunnels)),
+        ?assertEqual(#{}, Tests),
+        ?assert(lists:member({tunnel_failed, outbound, timeout}, Events)),
+        After = i2p_counters:snapshot(),
+        ?assertEqual(
+            1,
+            maps:get(tunnel_test_timeouts, After, 0) -
+                maps:get(tunnel_test_timeouts, Before, 0)
+        )
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
+%% A DeliveryStatus receipt that matches an outstanding test erases it — the
+%% receive path of a 0.9.68 test.
+tunnel_test_receipt_erases_outstanding_test(_Config) ->
+    {Pid, _Local} = start_tunnel_srv(make_router()),
+    try
+        TestID = inject_test(700, erlang:system_time(millisecond)),
+        %% The production receipt path — see `m:i2p_tunnel_relay`.
+        gen_server:cast(i2p_tunnel_srv, {tunnel_test_ok, TestID}),
+        #{tunnel_tests := Tests} = sys:get_state(i2p_tunnel_srv),
+        ?assertEqual(#{}, Tests)
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
+%% A test still inside its timeout window: the tick re-sends for its tunnel
+%% and the entry it registers records the tested tunnel's identity — the
+%% record the timeout mark needs to find the tunnel on the expiry path.
+tunnel_test_within_timeout_resends_and_records_identity(_Config) ->
+    {Pid, _Local} = start_tunnel_srv(make_router()),
+    try
+        ok = inject_outbound_entry(700, entry(700, 2)),
+        ok = inject_inbound_entry(800, entry(800, 3)),
+        inject_test(700, erlang:system_time(millisecond) - 1_000),
+        i2p_tunnel_srv ! tunnel_test_tick,
+        _ = i2p_tunnel_srv:status(),
+        #{tunnels := Tunnels} = i2p_tunnel_srv:status(),
+        ?assert(maps:is_key(700, Tunnels)),
+        #{tunnel_tests := Tests} = sys:get_state(i2p_tunnel_srv),
+        ?assert(
+            lists:member(
+                {700, tunnels},
+                [
+                    {
+                        maps:get(tunnel_id, Entry, undefined),
+                        maps:get(tunnel_map, Entry, undefined)
+                    }
+                 || Entry <- maps:values(Tests)
+                ]
+            )
+        )
+    after
+        stop_tunnel_srv(Pid)
+    end.
 
 %%%%%%%%% Endpoint roles are accepted; reply rides the record's path %%%%%%%%%
 
@@ -1877,6 +1965,22 @@ inject_inbound_entry(RecvID, Entry) ->
         State#{inbound := maps:put(RecvID, Entry, Inbound)}
     end),
     ok.
+
+%% inject_test/2 — register an outstanding tunnel-test entry naming `TunID`
+%% and return its message ID. `SentAt` sets the entry's send time, so a case
+%% chooses it past or inside the timeout window.
+inject_test(TunID, SentAt) ->
+    TestID = crypto:strong_rand_bytes(4),
+    sys:replace_state(i2p_tunnel_srv, fun(State) ->
+        State#{
+            tunnel_tests := maps:put(
+                TestID,
+                #{sent_at => SentAt, tunnel_id => TunID, tunnel_map => tunnels},
+                maps:get(tunnel_tests, State, #{})
+            )
+        }
+    end),
+    TestID.
 
 %% entry/2 — build a minimal active tunnel entry with Hops random router
 %% hashes starting at tunnel ID Base.
