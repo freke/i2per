@@ -111,6 +111,14 @@ CI refuses a tag that disagrees.
   failures and the manual `published_host` fallback are documented in the
   service moduledoc (#C2XSEV1).
 
+- The SSU2 peer-test message-4 deadline now measures idle-deferral progress
+  instead of reporting while the session is alive: while the in-session
+  message 1 is still queued or unacked the deadline extends instead of
+  reporting `no_charlie_report` (the SSU2 spec delegates message 1-4 delivery
+  to the data-phase ACK and retransmission processes and sets no peer-test
+  timeout), and the genuinely-absent conclusion now requires the leg to have
+  left the data phase (#P32DAPT).
+
 ## [0.10.0] — 2026-11-10
 
 **The hardening release.** 0.10.0 carries the 0.9.0 hardening programme —

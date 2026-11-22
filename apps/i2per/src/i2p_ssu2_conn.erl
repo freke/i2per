@@ -224,9 +224,11 @@ clearing `remote_ri` in isolation once made every Charlie reply sign over
 %% before the total deadline, while a test with no delivery progress still
 %% resolves. Overridable per app via `i2per` env `peertest_msg4_timeout_ms`.
 -define(PEERTEST_MSG4_TIMEOUT_MS, 15000).
-%% Total wall-clock budget for a peer test to produce message 4 or other
-%% evidence. Matches i2pd's SSU2_PEER_TEST_EXPIRATION_TIMEOUT (60 s); the
-%% spec sets no peer-test constant. Overridable per app via `i2per` env
+%% Wall-clock budget per idle-deferral period for a peer test to produce
+%% message 4 or other evidence, extended while the in-session message 1 is
+%% still queued or unacked — see `f:handle_peertest_msg4_timeout/3`. Matches
+%% i2pd's SSU2_PEER_TEST_EXPIRATION_TIMEOUT (60 s); the spec sets no
+%% peer-test constant. Overridable per app via `i2per` env
 %% `peertest_msg4_total_ms`.
 -define(PEERTEST_MSG4_TOTAL_MS, 60000).
 %% Out-of-session HolePunch (type 11): Charlie pre-opening a path to Alice
@@ -1789,18 +1791,44 @@ handle_peertest_msg4_timeout(Nonce, PT, State) ->
             Now = erlang:monotonic_time(millisecond),
             Deadline = maps:get(msg4_deadline, PT, Now),
             Remaining = Deadline - Now,
+            Msg1Pending = peertest_msg1_pending(Nonce, State),
             case Remaining =< 0 of
                 true ->
-                    i2p_log:debug({peertest, msg4_timeout, Nonce, expired}, role(State)),
-                    logger:info("SSU2 peer test ~p: no_charlie_report", [AddrType]),
-                    Outcome = i2p_peertest:result(reject, false, false),
-                    i2p_events:notify({peertest_result, AddrType, Outcome}),
-                    _ = unregister_peertest_conn_ids(Nonce),
-                    clear_peertest(State);
+                    case Msg1Pending of
+                        true ->
+                            %% The deadline passed while the in-session message 1
+                            %% is still queued or unacked: the session is alive
+                            %% here and the block is merely delayed, not absent.
+                            %% The SSU2 spec delegates message 1-4 delivery to
+                            %% the data-phase ACK and retransmission processes
+                            %% and sets no peer-test timeout, so this is
+                            %% idle-deferral progress: extend the deadline. The
+                            %% genuinely-absent `no_charlie_report` conclusion
+                            %% additionally requires the leg to have left the
+                            %% data phase.
+                            i2p_log:debug({peertest, msg4_timeout, Nonce, extend}, role(State)),
+                            Ref = erlang:send_after(
+                                peertest_msg4_timeout_ms(),
+                                self(),
+                                {peertest_msg4_timeout, Nonce}
+                            ),
+                            State#{
+                                pending_test => PT#{
+                                    msg4_ref => Ref,
+                                    msg4_deadline => Now + peertest_msg4_total_ms()
+                                }
+                            };
+                        false ->
+                            i2p_log:debug({peertest, msg4_timeout, Nonce, expired}, role(State)),
+                            logger:info("SSU2 peer test ~p: no_charlie_report", [AddrType]),
+                            Outcome = i2p_peertest:result(reject, false, false),
+                            i2p_events:notify({peertest_result, AddrType, Outcome}),
+                            _ = unregister_peertest_conn_ids(Nonce),
+                            clear_peertest(State)
+                    end;
                 false ->
-                    PendingDelivery = peertest_msg1_pending(Nonce, State),
                     i2p_log:debug(
-                        {peertest, msg4_timeout, Nonce, rearm, Remaining, PendingDelivery},
+                        {peertest, msg4_timeout, Nonce, rearm, Remaining, Msg1Pending},
                         role(State)
                     ),
                     Delay = min(peertest_msg4_timeout_ms(), Remaining),
@@ -2006,8 +2034,9 @@ do_initiate_peertest(BobHash, Port, Ip, State) ->
     %% data-phase ACK/retransmission and sets no peer-test timeout; i2pd uses a
     %% 60 s wall-clock expiry (SSU2_PEER_TEST_EXPIRATION_TIMEOUT). We re-arm
     %% while the total budget has not elapsed so congestion-delayed in-session
-    %% blocks do not produce a false `no_charlie_report`; the deadline is the
-    %% hard cap.
+    %% blocks do not produce a false `no_charlie_report`; once the budget has
+    %% elapsed while the delivery leg is still pending we extend it instead —
+    %% the deadline measures idle-deferral progress, per the spec.
     Interval = peertest_msg4_timeout_ms(),
     Total = peertest_msg4_total_ms(),
     Deadline = erlang:monotonic_time(millisecond) + Total,
