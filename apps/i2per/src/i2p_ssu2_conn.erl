@@ -1054,6 +1054,8 @@ maybe_seen5(_Nonce, State) ->
 %% externally mapped address or port we cannot learn from our own socket. A
 %% retransmitted message 7 carries the same value, so overwriting is harmless.
 maybe_seen7(Nonce, Blocks, #{pending_test := #{nonce := Nonce} = PT} = State) ->
+    _ = i2p_counters:add(peertest_msg7_received, 1),
+    i2p_log:debug({peertest, msg7_received, Nonce}, role(State)),
     AddrType = maps:get(addr_type, PT, ipv4),
     PT1 = PT#{seen7 => true},
     PT2 =
@@ -1621,6 +1623,7 @@ handle_peertest(Blocks, State) ->
             %% test nor emit a spurious result.
             case maps:get(pending_test, State, undefined) of
                 #{nonce := Nonce} ->
+                    _ = i2p_counters:add(peertest_msg4_handled, 1),
                     case i2p_peertest:is_reject(Code) of
                         true ->
                             i2p_log:debug({pt_dispatch, alice, 4, reject_concluded}, role(State)),
@@ -1725,6 +1728,8 @@ maybe_probe_charlie(State) ->
 %% endpoint, as in the message-1 request. Signature is optional out-of-session.
 send_msg6(Target, #{nonce := Nonce, aport := Port, aip := Ip}, State) ->
     Msg6 = i2p_peertest:block(6, 0, 0, <<>>, 2, Nonce, unix_now(), Port, Ip, <<>>),
+    _ = i2p_counters:add(peertest_msg6_sent, 1),
+    i2p_log:debug({peertest, msg6_sent, Nonce}, role(State)),
     send_out_of_session(Target, Nonce, Msg6, State).
 
 %% Send an out-of-session (type 7) PeerTest message addressed to `Target`
@@ -2008,6 +2013,8 @@ send_charlie_msg5(Nonce, Ts, Port, Ip, State = #{pt_target := Target}) when Targ
     {ok, Packet} = i2p_ssu2:encode_peertest(Bik, 0, Dst, Src, [Msg5]),
     {ok, {IP, TPort}} = endpoint(maps:get(host, Target), maps:get(port, Target)),
     i2p_ssu2_listener:send(maps:get(listener, State), Packet, {IP, TPort}),
+    _ = i2p_counters:add(peertest_msg5_sent, 1),
+    i2p_log:debug({peertest, msg5_sent, Nonce}, role(State)),
     State;
 send_charlie_msg5(_Nonce, _Ts, _Port, _Ip, State) ->
     State.

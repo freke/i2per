@@ -184,7 +184,7 @@ ordinary_session_observations_need_two_witnesses(_Config) ->
         ?assertEqual(no_cast, wait_cast(100)),
         observe(ipv4, {?OBSERVED_IP, ?OBSERVED_PORT}, <<"peer-b">>),
         ?assertEqual(
-            {apply_external_address, ?OBSERVED_IP, ?OBSERVED_PORT}, wait_cast(2000)
+            {apply_external_address, ?OBSERVED_IP, undefined}, wait_cast(2000)
         )
     end).
 

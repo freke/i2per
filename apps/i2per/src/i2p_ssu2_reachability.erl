@@ -130,6 +130,9 @@ Input: `{IpBytes, Port}` from an Address block, the observing peer's source
 milliseconds, and the manager state. Output: the updated state. The peer
 manager is asked to publish only when two distinct sources reported the same
 endpoint inside the observation window and the publish interval has elapsed.
+Only the host is forwarded: an established session's view of our source port is
+not the port the listener binds, so it must not replace the published SSU2 port
+(#XMTWNYY). The peer-test message-7 path remains the one that can move the port.
 Exported so the debounce arithmetic is testable without booting a router; the
 call to `m:i2p_peer` is the same best-effort forward the event handler uses.
 """.
@@ -143,8 +146,8 @@ consider_external_observation(Endpoint, Source, Now, State) ->
     Sources = maps:get(Endpoint, Observations1),
     case map_size(Sources) >= 2 andalso publish_allowed(Endpoint, Published, Now) of
         true ->
-            {Ip, Port} = Endpoint,
-            forward_external_address(Ip, Port),
+            {Ip, _Port} = Endpoint,
+            forward_external_address(Ip, undefined),
             State#{
                 external_observations := Observations1,
                 external_published := #{endpoint => Endpoint, at => Now}

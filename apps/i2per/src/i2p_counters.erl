@@ -540,10 +540,26 @@ counters() ->
         %% says the NetDb had nobody to offer -- as opposed to a candidate that
         %% was offered and did not answer -- and it is what a router with too
         %% few peers sees.
+        %%
+        %% The dial and chain counters below make the no_charlie_report outcome
+        %% diagnosable from a live run without attaching a debugger: a counter
+        %% that stays at zero names the leg that never completed (#JD5CHPH).
         charlie_selections_attempted,
         charlie_selections_succeeded,
         charlie_selections_no_candidate,
         charlie_selections_rejected,
+        charlie_candidates_considered,
+        charlie_dials_attempted,
+        charlie_dials_succeeded,
+        charlie_dials_failed,
+        peertest_msg1_received,
+        peertest_msg2_relayed,
+        peertest_msg3_received,
+        peertest_msg4_relayed,
+        peertest_msg4_handled,
+        peertest_msg5_sent,
+        peertest_msg6_sent,
+        peertest_msg7_received,
 
         %% %%%%% Datagram2 %%%%%
         %%

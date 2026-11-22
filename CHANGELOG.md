@@ -67,7 +67,20 @@ CI refuses a tag that disagrees.
   The peer-test path, the `published_host` pin and the live-network publicness
   gate are unchanged.
 
+- Peer-test / Charlie chain observability counters and debug logging so a live
+  `no_charlie_report` run can be diagnosed from counter snapshots: candidate pool
+  size, dial attempt/success/failure, and message 1-7 chain counters in
+  `i2p_counters`, wired through `i2p_peertest_coord` and `i2p_ssu2_conn`
+  (#JD5CHPH).
+
 ### Fixed
+
+- Ordinary-session SSU2 external-address observations now move only the host
+  of the published RouterInfo, never the port. A peer's view of our source port
+  is not a listener address; treating it as one republished the RouterInfo with
+  a port Charlie cannot dial and destabilised the peer test (#XMTWNYY). The
+  peer-test message-7 path still publishes the observed port when a NAT rewrites
+  it, and an unchanged host no longer triggers a re-sign.
 
 - Live inbound and outbound tunnel builds timed out every time (12/12 in 300s):
   no client tunnels, no LeaseSet, no SAM. The build STB travelled as a garlic

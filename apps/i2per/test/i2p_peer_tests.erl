@@ -301,6 +301,41 @@ apply_external_address_rebuilds_the_published_address_test() ->
         end
     ).
 
+%% An ordinary-session observation carries only the host. The peer manager is
+%% asked to move the published address to that host while keeping the port the
+%% listener actually binds: a peer's view of our source port is not a listener
+%% address and must not churn the published RouterInfo (#XMTWNYY).
+apply_external_address_with_undefined_port_updates_host_only_test() ->
+    with_peer_env(
+        [{live_network, false}, {transports, [ntcp2, ssu2]}, {ssu2, enable_udp}],
+        fun() ->
+            State = with_published_endpoint(<<"203.0.113.7">>, 40000),
+            {noreply, State1} = i2p_peer:handle_cast(
+                {apply_external_address, <<203, 0, 113, 8>>, undefined}, State
+            ),
+            #{ssu2_addr := SSU2} = maps:get(local, State1),
+            ?assertEqual(<<"203.0.113.8">>, host_of(SSU2)),
+            ?assertEqual(<<"40000">>, port_of(SSU2))
+        end
+    ).
+
+%% With no port in the observation, a host that already matches is unchanged
+%% even if the observing peer saw a different source port. Rebuilding here
+%% would re-sign the RouterInfo and republish the same endpoint (#XMTWNYY).
+apply_external_address_with_undefined_port_skips_an_unchanged_host_test() ->
+    with_peer_env(
+        [{live_network, false}, {transports, [ntcp2, ssu2]}, {ssu2, enable_udp}],
+        fun() ->
+            State = with_published_endpoint(<<"203.0.113.7">>, 40000),
+            ?assertEqual(
+                {noreply, State},
+                i2p_peer:handle_cast(
+                    {apply_external_address, <<203, 0, 113, 7>>, undefined}, State
+                )
+            )
+        end
+    ).
+
 %% A private or loopback endpoint is evidence of a mapping, not of
 %% reachability on the open network. While `live_network` is true it must not
 %% reach the published RouterInfo.

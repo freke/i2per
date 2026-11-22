@@ -335,12 +335,16 @@ choice always wins over discovery — and a reported endpoint that is not public
 is refused while `live_network` is true, so a peer test run over a private or
 loopback path cannot poison a live RouterInfo.
 
-Input: the observed IP, 4 or 16 bytes in network order; the observed port.
-Output: `ok` — the rebuild and re-announce are queued.
+Input: the observed IP, 4 or 16 bytes in network order; the observed port, or
+`undefined` when the source only knows the host (an ordinary-session Address
+block, where a peer's view of our source port is not a listener address and
+must not churn the published port, #XMTWNYY). Output: `ok` — the rebuild and
+re-announce are queued.
 """.
--spec apply_external_address(binary(), 1..65535) -> ok.
+-spec apply_external_address(binary(), undefined | 1..65535) -> ok.
 apply_external_address(IpBin, Port) when
-    is_binary(IpBin), is_integer(Port), Port >= 1, Port =< 65535
+    is_binary(IpBin),
+    (Port =:= undefined orelse (is_integer(Port) andalso Port >= 1 andalso Port =< 65535))
 ->
     case published_host_pinned() of
         true ->
@@ -1060,13 +1064,15 @@ parse_asserted(Host, PortStr) ->
 
 %% %%%%% Externally discovered addresses %%%%% %%%
 
-%% A peer test reported where Charlie saw our message 6 arrive. Validate the
-%% observation before it can reach the published RouterInfo: the bytes must be
-%% one of the two address families, the port must be one a listener can sit on,
-%% and on the live network the address must be public. A private or loopback
-%% observation is useful only in a test bed, where `live_network` is false.
+%% A peer reported where it saw our traffic arrive. Validate the observation
+%% before it can reach the published RouterInfo: the bytes must be one of the two
+%% address families, a supplied port must be one a listener can sit on (an
+%% ordinary-session observation supplies only the host, as `undefined`), and on
+%% the live network the address must be public. A private or loopback observation
+%% is useful only in a test bed, where `live_network` is false.
 apply_observed_address(IpBin, Port, State) when
-    is_binary(IpBin), is_integer(Port), Port >= 1024, Port =< 65535
+    is_binary(IpBin),
+    (Port =:= undefined orelse (is_integer(Port) andalso Port >= 1024 andalso Port =< 65535))
 ->
     case byte_size(IpBin) of
         4 -> publish_observed_address(ip_tuple(IpBin), Port, State);

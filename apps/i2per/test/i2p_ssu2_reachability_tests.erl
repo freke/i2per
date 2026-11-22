@@ -33,7 +33,7 @@ two_independent_peers_publish_once_test() ->
     {Second, State2} = capture_apply(fun() ->
         i2p_ssu2_reachability:consider_external_observation(?ENDPOINT, <<"peer-b">>, 2000, State1)
     end),
-    ?assertEqual({cast, {apply_external_address, ?IP, ?PORT}}, Second),
+    ?assertEqual({cast, {apply_external_address, ?IP, undefined}}, Second),
     ?assertEqual(
         #{endpoint => ?ENDPOINT, at => 2000},
         maps:get(external_published, State2)
@@ -65,7 +65,7 @@ a_new_endpoint_waits_for_the_publish_interval_test() ->
             ?OTHER_ENDPOINT, <<"peer-d">>, 62002, LateStateOne
         )
     end),
-    ?assertEqual({cast, {apply_external_address, ?OTHER_IP, ?PORT}}, Late),
+    ?assertEqual({cast, {apply_external_address, ?OTHER_IP, undefined}}, Late),
     ?assertEqual(?OTHER_ENDPOINT, maps:get(endpoint, maps:get(external_published, LateState))).
 
 %% A witness that went quiet outside the observation window is not independent
