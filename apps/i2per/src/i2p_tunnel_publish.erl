@@ -392,7 +392,19 @@ build_and_publish(Dest, Seed, Gw, Tid, UntilSec, #{local := Local}) ->
         tunnel_id => Tid,
         end_date => (UntilSec * 1000) band 16#FFFFFFFF
     },
-    LS = i2p_leaset:build(Dest, NowSec, ?LS_VALID_DAYS, [Lease], Seed),
+    %% Service records / LS2 options (Proposal 167): an operator may attach
+    %% extra entries to the LeaseSet properties Mapping via the
+    %% `lease_set_options` application env (a map of binary key => binary value).
+    %% These are merged verbatim; service-record keys are validated by
+    %% `m:i2p_service_record` but never rejected here, so a typo surfaces in
+    %% the signed LeaseSet rather than silently dropping the publication.
+    LeaseSetOpts = application:get_env(i2per, lease_set_options, #{}),
+    Props =
+        case LeaseSetOpts of
+            M when is_map(M) -> M;
+            _ -> #{}
+        end,
+    LS = i2p_leaset:build(Dest, NowSec, ?LS_VALID_DAYS, Props, [Lease], Seed),
     StoreOutcome = store_own_lease(LS, NowSec),
     %% Refused by our own NetDb. `added` and `updated` are the two that mean the
     %% local copy is live; the rest mean it was judged older than, from the future

@@ -6,6 +6,17 @@ CI refuses a tag that disagrees.
 
 ## [Unreleased]
 
+### Changed
+
+- `router.version` is now `0.9.66` (was `0.9.65`): 0.9.46 (ECIES replies),
+  0.9.65 (Prop168 STB bandwidth), 0.9.66 (LS2 service records, Proposal 167)
+  and 0.9.68 (tunnel testing) are implemented. Service records live in the LS2
+  `properties` Mapping (`i2p_service_record`); operators attach them via the
+  `lease_set_options` application env, and SAM `NAMING LOOKUP ... OPTIONS=true`
+  returns them. Capabilities continue to be advertised via
+  `i2p_identity:local_caps/0` (bandwidth class, `R`/`U`, floodfill marker).
+  (ticket 3QSJ802)
+
 ### Added
 
 - Spec-compliance features from ticket WCENW5E: (1) DatabaseLookup now sets

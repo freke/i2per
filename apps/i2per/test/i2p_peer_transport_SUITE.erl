@@ -33,7 +33,8 @@
     a_peer_parked_on_ssu2_reports_ssu2_not_ntcp2/1,
     a_wedged_dial_is_released_by_its_deadline/1,
     one_stalled_connection_does_not_stop_the_others/1,
-    dead_peer_backs_off_then_recovers/1
+    dead_peer_backs_off_then_recovers/1,
+    a_remote_close_disconnects_the_peer/1
 ]).
 
 -include_lib("eunit/include/eunit.hrl").
@@ -106,7 +107,8 @@ all() ->
         a_peer_parked_on_ssu2_reports_ssu2_not_ntcp2,
         a_wedged_dial_is_released_by_its_deadline,
         one_stalled_connection_does_not_stop_the_others,
-        dead_peer_backs_off_then_recovers
+        dead_peer_backs_off_then_recovers,
+        a_remote_close_disconnects_the_peer
     ].
 
 %% ---------------------------------------------------------------------------
@@ -1023,6 +1025,37 @@ dead_peer_backs_off_then_recovers(_Config) ->
     await_peer_status(DHash, connected),
     i2p_peer:stop(),
     i2p_ntcp2_listener:stop(LD).
+
+%% ---------------------------------------------------------------------------
+%% A remote close is a routine session end. The peer manager must still mark
+%% the peer disconnected through its monitor, even though the connection now
+%% exits cleanly rather than with a crash reason.
+%% ---------------------------------------------------------------------------
+
+a_remote_close_disconnects_the_peer(_Config) ->
+    {A, B, _C} = trio(),
+    {ok, LB} = i2p_ntcp2_listener:listen(0, B, self()),
+    try
+        BRI = ri_at(listen_port(LB), B),
+        BHash = i2p_router_info:hash(BRI),
+        start_peer(local(A, 4668), [BRI]),
+        ok = i2p_peer:lookup(BHash, exploratory),
+        %% The listener's owner is this process, so the bob-side connection is
+        %% available here and stopping it closes the socket under alice.
+        {CB, {lookup, _}} = await_frame(),
+        {store, _} = recv_db_store(CB),
+        await_peer_status(BHash, connected),
+        #{status := connected, transport := ntcp2} = peer_status(BHash),
+        Events = i2p_ct_helpers:events_from(fun() ->
+            ok = i2p_ntcp2_conn:stop(CB),
+            await_peer_status(BHash, backoff)
+        end),
+        ?assert(lists:member({peer_disconnected, BHash}, Events)),
+        #{status := backoff} = peer_status(BHash),
+        i2p_peer:stop()
+    after
+        i2p_ntcp2_listener:stop(LB)
+    end.
 
 %% ---------------------------------------------------------------------------
 %% Transport-suite helpers. Wire receipts use `m:i2p_ct_helpers:wait_msg/2`.

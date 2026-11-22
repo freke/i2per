@@ -23,6 +23,7 @@
     peer_close_kills_conn/1,
     isolation/1,
     a_failed_handshake_says_why_not_normal/1,
+    a_close_during_the_handshake_is_not_a_crash/1,
     an_unowned_await_reports_only_the_end/1,
     send_does_not_wait_on_the_connection/1,
     a_peer_that_stops_reading_ends_the_connection/1,
@@ -124,6 +125,7 @@ all() ->
         peer_close_kills_conn,
         isolation,
         a_failed_handshake_says_why_not_normal,
+        a_close_during_the_handshake_is_not_a_crash,
         an_unowned_await_reports_only_the_end,
         send_does_not_wait_on_the_connection,
         a_peer_that_stops_reading_ends_the_connection,
@@ -417,7 +419,7 @@ idle_reap(_Config) ->
     end.
 
 %% --------------------------------------------------------------------------
-%% Let it crash: peer socket close ends the connection process
+%% A peer socket close ends the connection process, cleanly
 %% --------------------------------------------------------------------------
 
 peer_close_kills_conn(_Config) ->
@@ -427,13 +429,30 @@ peer_close_kills_conn(_Config) ->
         {ok, CA} = i2p_ntcp2_conn:connect(ri_at(listen_port(Listener), Bob), Alice, #{}),
         {CB, _} = await_ready(),
         MRef = erlang:monitor(process, CB),
-        %% The far end (Alice) closes the TCP connection.
-        i2p_ntcp2_conn:stop(CA),
-        receive
-            {'DOWN', MRef, process, CB, _} -> ok
-        after ?TIMEOUT ->
-            error(cb_survived_peer_close)
-        end
+        ReasonRef = make_ref(),
+        %% A remote close is a routine end of a session, not a fault. The monitor
+        %% must report a clean exit, and no error-level log line may be emitted:
+        %% the supervisor report this used to produce is the thing under test.
+        %% The log collector's marker is logged after the DOWN has been read, so
+        %% the absence below is a real absence rather than a delivery race.
+        Events = i2p_ct_helpers:log_events_from(fun() ->
+            %% The far end (Alice) closes the TCP connection.
+            ok = i2p_ntcp2_conn:stop(CA),
+            Reason =
+                receive
+                    {'DOWN', MRef, process, CB, R} -> R
+                after ?TIMEOUT ->
+                    error(cb_survived_peer_close)
+                end,
+            self() ! {peer_close_reason, ReasonRef, Reason},
+            ok
+        end),
+        Reason =
+            receive
+                {peer_close_reason, ReasonRef, R} -> R
+            end,
+        normal = Reason,
+        [] = [Event || Event = #{level := error} <- Events]
     after
         i2p_ntcp2_listener:stop(Listener)
     end.
@@ -530,6 +549,41 @@ a_failed_handshake_says_why_not_normal(_Config) ->
 %% a message addressed elsewhere. Nothing arrives here, and the case fails the
 %% moment the awaiter returns anything but `{error, normal}` — which is exactly
 %% what a wrongly-delivered announcement would look like.
+%% A peer that accepts the TCP connection and closes it before completing the
+%% Noise handshake is a failed dial, not a fault in this router. The initiator
+%% must report a handshake failure to its owner and exit normally, with no
+%% error-level log line: the live run's `exception exit: closed` was the shape
+%% this path used to take once the session was established, and the same
+%% distinction has to hold before it is.
+a_close_during_the_handshake_is_not_a_crash(_Config) ->
+    {Bob, Alice} = pair(),
+    {ok, LSock} = gen_tcp:listen(0, [binary, {packet, raw}, {active, false}]),
+    {ok, Port} = inet:port(LSock),
+    Closer = spawn_link(fun() ->
+        {ok, Sock} = gen_tcp:accept(LSock),
+        gen_tcp:close(Sock)
+    end),
+    MRef = erlang:monitor(process, Closer),
+    try
+        Events = i2p_ct_helpers:log_events_from(fun() ->
+            {error, {handshake, _}} =
+                i2p_ntcp2_conn:connect(
+                    ri_at(Port, Bob),
+                    Alice,
+                    #{owner => self(), timeout => 5000}
+                ),
+            receive
+                {'DOWN', MRef, process, Closer, normal} -> ok
+            after ?TIMEOUT ->
+                error(closer_survived_handshake_close)
+            end,
+            ok
+        end),
+        [] = [Event || Event = #{level := error} <- Events]
+    after
+        gen_tcp:close(LSock)
+    end.
+
 an_unowned_await_reports_only_the_end(_Config) ->
     {Bob, Alice} = pair(),
     {ok, Dead} = gen_tcp:listen(0, [binary, {packet, raw}, {active, false}]),
@@ -1415,8 +1469,8 @@ receive_frame(Conn) ->
 %% Assert every pid exits within the window, and that idle reaping fired on at
 %% least one of them. The first end whose idle timer fires exits
 %% `{idle_timeout, no_activity}` and its process death closes the TCP socket,
-%% so the other end's `recv` surfaces `{error, closed}` and that conn exits
-%% `closed` before its own idle timer is ever evaluated. Both are valid reaping
+%% so the other end's `recv` surfaces `{error, closed}` and that conn ends
+%% `normal` before its own idle timer is ever evaluated. Both are valid reaping
 %% outcomes for an idle pair; the self-reap is what this test proves. All
 %% monitors are armed before any is awaited so the two ends' exits (which may
 %% be microseconds apart) cannot be missed as a `noproc` DOWN.
@@ -1436,7 +1490,7 @@ expect_idle_exit(Pids) ->
     lists:foreach(
         fun
             ({idle_timeout, no_activity}) -> ok;
-            (closed) -> ok;
+            (normal) -> ok;
             (Other) -> erlang:error({unexpected_exit, Other})
         end,
         Reasons

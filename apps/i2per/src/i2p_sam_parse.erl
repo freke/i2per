@@ -59,7 +59,7 @@ Output: the command tuple (see the individual clauses), or
     | {stream_accept, i2p_sam_session:session_id()}
     | {stream_forward, i2p_sam_session:session_id(), binary() | undefined, binary()}
     | {datagram_send, i2p_sam_session:send_kind(), binary(), binary()}
-    | {naming_lookup, binary()}
+    | {naming_lookup, binary(), boolean()}
     | {error, unknown_command}.
 parse_command(Line) ->
     Tokens = binary:split(Line, <<" ">>, [global]),
@@ -129,7 +129,7 @@ parse_b32_address(Addr) ->
     | {stream_accept, i2p_sam_session:session_id()}
     | {stream_forward, i2p_sam_session:session_id(), binary() | undefined, binary()}
     | {datagram_send, i2p_sam_session:send_kind(), binary(), binary()}
-    | {naming_lookup, binary()}
+    | {naming_lookup, binary(), boolean()}
     | {error, unknown_command}.
 parse_command_tokens([<<"DEST">>, <<"GENERATE">> | Rest]) ->
     SigTypeBin = parse_kv(<<"SIGNATURE_TYPE">>, Rest, <<"7">>),
@@ -166,7 +166,9 @@ parse_command_tokens([<<"DATAGRAM2">>, <<"SEND">> | Rest]) ->
     {datagram_send, datagram2, Dest, Size};
 parse_command_tokens([<<"NAMING">>, <<"LOOKUP">> | Rest]) ->
     Name = parse_kv(<<"NAME">>, Rest, <<>>),
-    {naming_lookup, Name};
+    Opts = parse_kv(<<"OPTIONS">>, Rest, <<"false">>),
+    Options = (Opts =:= <<"true">>) orelse (Opts =:= <<"TRUE">>),
+    {naming_lookup, Name, Options};
 parse_command_tokens(_) ->
     {error, unknown_command}.
 

@@ -532,8 +532,8 @@ handle_command(Line, State) ->
             handle_stream_forward(Id, Host, PortBin, State);
         {datagram_send, Kind, DestB64, SizeBin} ->
             handle_datagram_send(Kind, DestB64, SizeBin, State);
-        {naming_lookup, Name} ->
-            handle_naming_lookup(Name, State);
+        {naming_lookup, Name, Options} ->
+            handle_naming_lookup(Name, Options, State);
         {error, _Reason} ->
             send_line(State, <<"SESSION STATUS RESULT=I2P_ERROR MESSAGE=\"unknown command\"">>),
             State
@@ -1311,16 +1311,29 @@ handle_datagram_send(Kind, DestB64, SizeBin, State) ->
             exit({protocol_error, datagram_send_without_datagram_session})
     end.
 
--spec handle_naming_lookup(binary(), state()) -> state().
-handle_naming_lookup(Name, State) ->
+-spec handle_naming_lookup(binary(), boolean(), state()) -> state().
+handle_naming_lookup(Name, Options, State) ->
     case resolve_name(Name) of
         {ok, DestB64} ->
-            send_line(State, [
+            Base = [
                 <<"NAMING REPLY RESULT=OK NAME=">>,
                 Name,
                 <<" VALUE=">>,
                 DestB64
-            ]),
+            ],
+            Line =
+                case Options of
+                    true ->
+                        case lookup_options(Name) of
+                            {ok, Props} ->
+                                Base ++ options_tokens(Props);
+                            _ ->
+                                Base
+                        end;
+                    false ->
+                        Base
+                end,
+            send_line(State, Line),
             State;
         {error, _} ->
             send_line(State, [
@@ -1328,6 +1341,40 @@ handle_naming_lookup(Name, State) ->
             ]),
             State
     end.
+
+%% lookup_options/1 — fetch the LS2 properties Mapping for a resolved name,
+%% when available. Returns `{error, _}` when no LeaseSet can be found.
+lookup_options(Name) ->
+    case i2p_sam_parse:parse_b32_address(Name) of
+        {ok, DestHash} ->
+            case i2p_netdb_srv:find_ls(DestHash) of
+                {ok, LS} -> {ok, i2p_leaset:properties(LS)};
+                _ -> {error, not_found}
+            end;
+        error ->
+            case i2p_addressbook:resolve(Name) of
+                {ok, DestB64} ->
+                    case decode_dest_b64(DestB64) of
+                        {ok, DestHash} ->
+                            case i2p_netdb_srv:find_ls(DestHash) of
+                                {ok, LS} -> {ok, i2p_leaset:properties(LS)};
+                                _ -> {error, not_found}
+                            end;
+                        _ ->
+                            {error, not_found}
+                    end;
+                _ ->
+                    {error, not_found}
+            end
+    end.
+
+options_tokens(Props) ->
+    lists:flatmap(
+        fun({K, V}) ->
+            [<<" OPTION:">>, K, <<"=">>, V]
+        end,
+        maps:to_list(Props)
+    ).
 
 %%%%%%% %%% Internal %%%%%%%
 
