@@ -14,7 +14,7 @@ CI refuses a tag that disagrees.
   `properties` Mapping (`i2p_service_record`); operators attach them via the
   `lease_set_options` application env, and SAM `NAMING LOOKUP ... OPTIONS=true`
   returns them. Capabilities continue to be advertised via
-  `i2p_identity:local_caps/0` (bandwidth class, `R`/`U`, floodfill marker).
+  `i2p_router_info:caps_string/3` (bandwidth class, `R`/`U`, floodfill marker).
   (ticket 3QSJ802)
 
 ### Added
@@ -23,7 +23,7 @@ CI refuses a tag that disagrees.
   the ECIESFlag (bit 4, 0.9.46) with enclosed ECIES reply keys and replies to
   ECIES routers with an Existing Session–sealed DatabaseStore/SearchReply —
   the spec's AEAD reply path (`i2p_i2np:db_lookup_ecies/5`,
-  `db_lookup_ecies_via_tunnel/6`, `i2p_peer:send_reply_msg/4`); the version
+  `db_lookup_ecies_via_tunnel/6`); the version
   gate is `router.version >= 0.9.46` per the spec's "must only be set when
   sending to routers with version 0.9.46 or higher", and `router.version` is
   now 0.9.46. (2) Tunnel build requests now parse the Prop168 Mapping of
@@ -48,8 +48,8 @@ CI refuses a tag that disagrees.
   request's `l` limit ("only to IBGW"), and the creator-side builder
   `i2p_tunnel:build_options/1` enforces the constraint `m <= r <= l` (`r`
   clamped into range, `m > l` an error). The figure is recorded as before —
-  the outbound tunnel entry type now includes the `bandwidth` field the
-  creator fills in `i2p_tunnel_build:finish_build/3`.
+  the outbound tunnel entry type now includes the `bandwidth` field, filled
+  in by the tunnel builder when the build completes.
 
 - A `published_private` smoke profile that publishes the (possibly private) host address with `ntcp2_published=true` and `allow_private_host=true`, mirroring i2pd's LAN behaviour, so an i2per router can receive tunnel build replies on a LAN/VPN instead of being introducer-only (#28JHW04). Selectable via `--profile published_private` in `scripts/live_smoke.escript`.
 

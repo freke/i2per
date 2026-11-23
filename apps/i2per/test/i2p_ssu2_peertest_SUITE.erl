@@ -26,10 +26,18 @@
     auto_select_dial_failure_rejects_alice/1,
     auto_select_excludes_alice_herself/1,
     auto_select_sends_alice_ri_before_msg2/1,
+    auto_selected_charlie_publishes_external_address/1,
+    pinned_host_wins_over_msg7_observation/1,
     msg4_timeout_rearms_then_expires/1,
     msg4_timeout_seen5_judges_reachable/1,
     msg4_timeout_delayed_msg4_delivered/1,
     msg4_timeout_extends_while_msg1_pending/1
+]).
+%% Test-case info functions. CT reads a case's timetrap from here, not from
+%% the config `init_per_testcase/2` returns -- see the note above them.
+-export([
+    auto_selected_charlie_publishes_external_address/0,
+    pinned_host_wins_over_msg7_observation/0
 ]).
 
 -define(APP, i2per).
@@ -38,6 +46,22 @@
 
 suite() ->
     [{timetrap, 30000}].
+
+%% The two publication cases need more than the suite's 30 s: a full 1-7
+%% exchange plus the post-result observation window, and the pin case an
+%% additional negative window and a positive control after it.
+%%
+%% **This is the only place CT reads a per-case timetrap from.** Measured on
+%% OTP 28: a `Case/0` info function returning 2000 killed a 5 s sleep with
+%% `timetrap_timeout`, while the same `{timetrap, 2000}` returned from
+%% `init_per_testcase/2` left the case at the 1800000 ms default and it passed.
+%% `start_app/2` still receives 40000 for these two so the config it returns
+%% says what is in force, but that config is not what enforces it.
+auto_selected_charlie_publishes_external_address() ->
+    [{timetrap, 40000}].
+
+pinned_host_wins_over_msg7_observation() ->
+    [{timetrap, 40000}].
 
 all() ->
     [
@@ -53,6 +77,8 @@ all() ->
         auto_select_dial_failure_rejects_alice,
         auto_select_excludes_alice_herself,
         auto_select_sends_alice_ri_before_msg2,
+        auto_selected_charlie_publishes_external_address,
+        pinned_host_wins_over_msg7_observation,
         msg4_timeout_rearms_then_expires,
         msg4_timeout_seen5_judges_reachable,
         msg4_timeout_delayed_msg4_delivered,
@@ -70,13 +96,16 @@ init_per_testcase(charlie_reply_block_signs_correctly, Config) ->
     Config;
 init_per_testcase(Case, Config) ->
     i2p_ct_helpers:start_ssu2_trace(),
-    start_app(
+    Config1 = start_app(
         Config,
         case Case of
             full_seven_message_peertest_loopback -> 40000;
+            auto_selected_charlie_publishes_external_address -> 40000;
+            pinned_host_wins_over_msg7_observation -> 40000;
             _ -> 30000
         end
-    ).
+    ),
+    push_publication_env(Case, Config1).
 
 start_app(Config, Timetrap) ->
     {ok, _} = application:ensure_all_started(?APP),
@@ -84,10 +113,89 @@ start_app(Config, Timetrap) ->
 
 end_per_testcase(charlie_reply_block_signs_correctly, _Config) ->
     ok;
-end_per_testcase(_Case, _Config) ->
+end_per_testcase(Case, Config) ->
+    restore_publication_env(Config),
+    stop_publication_peer(Case),
     application:stop(?APP),
     i2p_ct_helpers:stop_ssu2_trace(),
     ok.
+
+%% The publication cases need the runtime shaped so a loopback observation is
+%% publishable and nothing dials out from under the assertion:
+%%
+%% - `ssu2 = enable_udp` — `i2p_identity:rebuild_with_published_address/3`
+%%   asks whether SSU2 is served *at rebuild time*; with the key absent the
+%%   answer is `no_udp`, the rebuilt RouterInfo loses its SSU2 address, and
+%%   there is nothing to read back.
+%% - `live_network = false` — a loopback observation is refused while the
+%%   network is live, and `floodfill_publish/1` plus the discovery kick become
+%%   no-ops, so the peer manager's only work in this window is the publication
+%%   the case is about.
+%% - `peer_topup_delay_ms = 60000` — the default is 0, which would dial for
+%%   peers the moment the manager starts.
+%%
+%% The pin case additionally pins `published_host`, which is the behaviour
+%% under test. The saved values ride in Config so `end_per_testcase/2` puts
+%% them back: app env outlives `application:stop/1`, so a case that left a key
+%% behind would shape every later suite.
+push_publication_env(Case, Config) ->
+    case publication_case(Case) of
+        false ->
+            Config;
+        true ->
+            Keys = [ssu2, live_network, published_host, peer_topup_delay_ms],
+            Saved = [{Key, application:get_env(?APP, Key)} || Key <- Keys],
+            ok = application:set_env(?APP, ssu2, enable_udp),
+            ok = application:set_env(?APP, live_network, false),
+            ok = application:set_env(?APP, peer_topup_delay_ms, 60000),
+            ok = set_publication_pin(Case),
+            [{publication_env, Saved} | Config]
+    end.
+
+set_publication_pin(pinned_host_wins_over_msg7_observation) ->
+    %% A documentation-range address: it names nothing real, so a publish that
+    %% slipped past the pin would be visible as a host that can only be a
+    %% mistake rather than as a plausible second loopback answer.
+    application:set_env(?APP, published_host, <<"198.51.100.9">>);
+set_publication_pin(_Case) ->
+    application:unset_env(?APP, published_host).
+
+restore_publication_env(Config) ->
+    case proplists:get_value(publication_env, Config) of
+        undefined ->
+            ok;
+        Saved ->
+            lists:foreach(
+                fun
+                    ({Key, {ok, Value}}) -> application:set_env(?APP, Key, Value);
+                    ({Key, undefined}) -> application:unset_env(?APP, Key)
+                end,
+                Saved
+            )
+    end.
+
+publication_case(auto_selected_charlie_publishes_external_address) -> true;
+publication_case(pinned_host_wins_over_msg7_observation) -> true;
+publication_case(_Case) -> false.
+
+%% The peer manager is started by the case (the app boots no identity, so it
+%% starts no peer manager), which makes its lifetime the case's to own: the
+%% `after` in the case stops it on the way out, and this runs when a timetrap
+%% killed that `after` along with the body.
+stop_publication_peer(Case) ->
+    case publication_case(Case) of
+        false ->
+            ok;
+        true ->
+            case whereis(i2p_peer) of
+                undefined ->
+                    ok;
+                Peer ->
+                    unlink(Peer),
+                    catch gen_server:stop(Peer),
+                    ok
+            end
+    end.
 
 %% ---------------------------------------------------------------------------
 %% Peer-test relay
@@ -737,6 +845,282 @@ block_signal({peertest, 2, _Code, _Flags, _Hash, _Ver, _Nonce, _Ts, _Port, _Ip, 
     msg2;
 block_signal(_, _) ->
     none.
+
+%% ---------------------------------------------------------------------------
+%% External-address publication from a controlled peer test
+%% ---------------------------------------------------------------------------
+
+%% The whole 1-7 exchange driven the way production runs it: the coordinator
+%% picks Charlie itself out of the NetDb — this case stores exactly one
+%% qualifying candidate, a live listener, so the draw has one name to choose —
+%% and the out-of-session leg concludes with message 7's Address block naming
+%% Alice's real endpoint.
+%%
+%% What is asserted beyond the verdict is the ticket: the peer manager holds a
+%% RouterInfo whose SSU2 address names port 19150, which is outside the
+%% ephemeral range and therefore can never be the listener's kernel-assigned
+%% port, and the observation must move both that slot and the RouterInfo a
+%% floodfill would store. Without the gap `endpoint_unchanged/3` would swallow
+%% the event as "already published" and the assertion would have nothing to
+%% fail on — which is why the fixture keeps the two apart while Alice's *session*
+%% still advertises her accurate RouterInfo, so message 5 reaches her listener
+%% and the test can conclude `reachable`.
+auto_selected_charlie_publishes_external_address(_Config) ->
+    Ctx = publication_setup(),
+    try
+        #{
+            peer := Peer,
+            host := Host,
+            alice_pid := AlicePid,
+            alice_ri := AliceRIBlock,
+            alice_port := AlicePort,
+            bob_hash := BobHash,
+            ip := Ip,
+            before := Before
+        } = Ctx,
+        %% The gap, asserted before anything runs: a published endpoint that
+        %% already matched the observation would make "the RI updated"
+        %% unfalsifiable.
+        {ok, Host, 19150} = published_ssu2_endpoint(Peer),
+        {ok, Host, 19150} = published_ri_endpoint(Peer),
+        true = AlicePort =/= 19150,
+
+        ok = i2p_ssu2_conn:send_router_info(AlicePid, 0, AliceRIBlock),
+        ok = i2p_ssu2_conn:initiate_peertest(AlicePid, BobHash, AlicePort, Ip),
+
+        ok = observe_for_result(?RELAY_WINDOW, Ip, AlicePort),
+        ok = i2p_ct_helpers:await(
+            fun() ->
+                published_ssu2_endpoint(Peer) =:= {ok, Host, AlicePort} andalso
+                    published_ri_endpoint(Peer) =:= {ok, Host, AlicePort}
+            end,
+            5000
+        ),
+        %% Read back once more after the wait, so the assertion lands on the
+        %% state rather than only on the predicate that ended the wait.
+        {ok, Host, AlicePort} = published_ssu2_endpoint(Peer),
+        {ok, Host, AlicePort} = published_ri_endpoint(Peer),
+        assert_charlie_flow_counters(Before, i2p_counters:snapshot())
+    after
+        publication_stop(Ctx)
+    end.
+
+%% The same flow with `published_host` pinned, and the published endpoint must
+%% not move. The pin is read inside `i2p_peer:apply_external_address/2` — the
+%% *caller*, reachability's own process — so a pinned observation is never cast
+%% at all; the counters move exactly as in the case above, and publication does
+%% not.
+%%
+%% "Must not happen" is a positive assertion about a non-event, and a plain
+%% wait cannot make one honest, so the window opens only after three
+%% synchronisations:
+%%
+%% 1. `bus_barrier/0` proves the reachability forwarder was handed the event —
+%%    the manager dispatches one event across the whole handler list before it
+%%    takes the next, so the barrier reaching the collector means every handler
+%%    already had the message-7 event that preceded it;
+%% 2. `gen_server:call(i2p_ssu2_reachability, detail)` queues behind that event,
+%%    and its answer must show the concluded rung — which is the proof, not the
+%%    argument, that reachability processed the event and ran (or skipped) the
+%%    forward before replying;
+%% 3. `sys:get_state/1` inside the wait queues behind any cast step 2 would have
+%%    let through, so the first read already reflects it.
+%%
+%% The remaining window only covers a write that is still to come.
+%%
+%% The case ends by dropping the pin and applying the same observation by hand.
+%% A negative that could never move would prove nothing about the pin; if the
+%% endpoint then moves, the fixture and the assertion were sound and the pin was
+%% the only thing holding it.
+pinned_host_wins_over_msg7_observation(_Config) ->
+    Ctx = publication_setup(),
+    try
+        #{
+            peer := Peer,
+            host := Host,
+            alice_pid := AlicePid,
+            alice_ri := AliceRIBlock,
+            alice_port := AlicePort,
+            bob_hash := BobHash,
+            ip := Ip,
+            before := Before
+        } = Ctx,
+        {ok, Host, 19150} = published_ssu2_endpoint(Peer),
+        true = AlicePort =/= 19150,
+
+        ok = i2p_ssu2_conn:send_router_info(AlicePid, 0, AliceRIBlock),
+        ok = i2p_ssu2_conn:initiate_peertest(AlicePid, BobHash, AlicePort, Ip),
+
+        ok = observe_for_result(?RELAY_WINDOW, Ip, AlicePort),
+        ok = assert_endpoint_never_moves(Peer, {ok, Host, 19150}, 1000),
+        assert_charlie_flow_counters(Before, i2p_counters:snapshot()),
+
+        ok = application:unset_env(?APP, published_host),
+        ok = i2p_peer:apply_external_address(Ip, AlicePort),
+        ok = i2p_ct_helpers:await(
+            fun() -> published_ssu2_endpoint(Peer) =:= {ok, Host, AlicePort} end,
+            5000
+        ),
+        {ok, Host, AlicePort} = published_ri_endpoint(Peer)
+    after
+        publication_stop(Ctx)
+    end.
+
+%% Everything the two publication cases share: the event collector, the Bob
+%% coordinator, the one controlled Charlie in the NetDb, Alice's listener and
+%% session, and the peer manager holding the stale RouterInfo. The returned map
+%% is what `publication_stop/1` tears down, so a failure mid-case releases the
+%% same set the happy path does.
+publication_setup() ->
+    {Events, Started} = start_events(),
+    ok = gen_event:add_handler(i2p_events, i2p_events_tests_collector, [self()]),
+    {BobLocal, _BobRIBlock} = bob_local(),
+    {ok, Coord} = i2p_peertest_coord:start_link(BobLocal),
+    BobPort = i2p_peertest_coord:port(Coord),
+
+    %% The controlled Charlie: a live listener whose RouterInfo is the only
+    %% qualifying candidate in the NetDb, so the coordinator's own selection
+    %% draws it and `dial_charlie/3` is never used to rig the choice.
+    {_CharlieListener, _CPort, CharlieLocal} = listen_full_local(<<"127.0.0.1">>),
+    {ok, _} = i2p_netdb_srv:store_binary(
+        i2p_router_info:to_binary(maps:get(ri, CharlieLocal)),
+        erlang:system_time(millisecond)
+    ),
+
+    %% Alice's session gets the accurate local map (message 5 is addressed to
+    %% the endpoint her RouterInfo advertises), the peer manager the stale one.
+    {AliceListener, AlicePort, AliceLocal} = listen_full_local(<<"127.0.0.1">>),
+    {ok, Peer} = i2p_peer:start_link(published_local(AliceLocal), []),
+
+    AliceRIBlock = maps:get(ri_binary, AliceLocal),
+    RemoteOpts =
+        #{
+            host => <<"127.0.0.1">>,
+            port => BobPort,
+            static_key => maps:get(static_pub, BobLocal),
+            intro_key => maps:get(intro_key, BobLocal)
+        },
+    {ok, AlicePid, _} =
+        i2p_ssu2_conn:connect(AliceLocal, RemoteOpts, AliceRIBlock, AliceListener, alice),
+    unlink(AlicePid),
+
+    #{
+        coord => Coord,
+        events => {Events, Started},
+        peer => Peer,
+        alice_pid => AlicePid,
+        alice_ri => AliceRIBlock,
+        alice_port => AlicePort,
+        bob_hash => maps:get(hash, BobLocal),
+        host => <<"127.0.0.1">>,
+        ip => <<127, 0, 0, 1>>,
+        before => i2p_counters:snapshot()
+    }.
+
+publication_stop(#{coord := Coord, events := {Events, Started}, peer := Peer}) ->
+    catch i2p_peertest_coord:stop(Coord),
+    gen_event:delete_handler(i2p_events, i2p_events_tests_collector, []),
+    case Started of
+        true -> catch gen_server:stop(Events);
+        false -> ok
+    end,
+    unlink(Peer),
+    catch gen_server:stop(Peer).
+
+%% Announce a marker and wait for it to come back: a delivery barrier for
+%% everything announced before it, because the manager dispatches one event
+%% across the whole handler list before it takes the next one. Same barrier as
+%% `i2p_ct_helpers:events_from/1`, kept here because the collector is the case's
+%% own and `events_from/1` brings its own.
+bus_barrier() ->
+    Barrier = {config_changed, {bus_barrier, make_ref()}, 1},
+    ok = i2p_events:notify(Barrier),
+    receive
+        Barrier -> ok
+    after 5000 ->
+        erlang:error({bus_barrier_not_delivered, Barrier})
+    end.
+
+%% Hold `Expected` in both published places until the window closes. See
+%% `pinned_host_wins_over_msg7_observation/1` for why the synchronisations come
+%% first: without them this is only a sleep that happens to be shorter than the
+%% path it is meant to catch.
+assert_endpoint_never_moves(Peer, Expected, WindowMs) ->
+    ok = bus_barrier(),
+    #{ipv4 := #{rung := reachable}} =
+        gen_server:call(i2p_ssu2_reachability, detail),
+    await_endpoint_stays(
+        Peer, Expected, erlang:monotonic_time(millisecond) + WindowMs
+    ).
+
+await_endpoint_stays(Peer, Expected, Deadline) ->
+    case {published_ssu2_endpoint(Peer), published_ri_endpoint(Peer)} of
+        {Expected, Expected} ->
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true ->
+                    ok;
+                false ->
+                    timer:sleep(25),
+                    await_endpoint_stays(Peer, Expected, Deadline)
+            end;
+        {Slot, Ri} ->
+            erlang:error(
+                {published_endpoint_moved, #{
+                    expected => Expected, ssu2_addr => Slot, ri => Ri
+                }}
+            )
+    end.
+
+%% The auto-selection contract, read as before/after deltas so work an earlier
+%% case recorded can never stand in for this one's. A zero delta on a counter
+%% that records work done means the flow this case claims to drive did not run;
+%% a nonzero delta on one that records a failure means it broke on the way.
+%% Neither bound is relaxed to make a case pass.
+assert_charlie_flow_counters(Before, After) ->
+    lists:foreach(
+        fun(Key) -> assert_advanced(Key, Before, After) end,
+        [
+            charlie_selections_attempted,
+            charlie_selections_succeeded,
+            charlie_dials_attempted,
+            charlie_dials_succeeded,
+            peertest_msg7_received
+        ]
+    ),
+    lists:foreach(
+        fun(Key) -> assert_quiet(Key, Before, After) end,
+        [
+            charlie_selections_no_candidate,
+            charlie_selections_rejected,
+            charlie_dials_failed
+        ]
+    ).
+
+assert_advanced(Key, Before, After) ->
+    case counter_delta(Key, Before, After) of
+        N when N >= 1 -> ok;
+        N ->
+            erlang:error(
+                {counter_never_advanced, #{
+                    key => Key, delta => N, before => Before, 'after' => After
+                }}
+            )
+    end.
+
+assert_quiet(Key, Before, After) ->
+    case counter_delta(Key, Before, After) of
+        0 ->
+            ok;
+        N ->
+            erlang:error(
+                {counter_moved_on_a_failure_path, #{
+                    key => Key, delta => N, before => Before, 'after' => After
+                }}
+            )
+    end.
+
+counter_delta(Key, Before, After) ->
+    maps:get(Key, After, 0) - maps:get(Key, Before, 0).
 
 %% ---------------------------------------------------------------------------
 %% PeerTest relay helpers
@@ -1399,6 +1783,62 @@ listen_full_local(Host) ->
 charlie_local() ->
     #{ri := RI} = Local = peer_local(),
     {Local, RI}.
+
+%% The peer manager's view of Alice: her real local map, but with a RouterInfo
+%% and `ssu2_addr` naming port 19150 rather than her listener. 19150 is outside
+%% the ephemeral range, so it can never be the kernel-assigned port and the gap
+%% against a real observation is guaranteed rather than hoped for. Same identity
+%% and signing seed, so `i2p_router_info:hash/1` — SHA-256 of the identity — is
+%% unchanged and the manager's `our_hash` still names this router.
+%%
+%% The session starts from the *unaltered* map: message 5 goes to the endpoint
+%% Alice's RouterInfo advertises, so a stale address there as well would mean
+%% Charlie's message 5 never arrives and no case could conclude `reachable`.
+published_local(AliceLocal) ->
+    #{ri := RealRI, sign_seed := Seed, static_pub := Pub, intro_key := Intro} = AliceLocal,
+    StaleAddr = i2p_router_info:ssu2_address(<<"127.0.0.1">>, 19150, Pub, Intro),
+    StaleRI = i2p_router_info:build(
+        i2p_router_info:identity(RealRI),
+        erlang:system_time(millisecond),
+        [StaleAddr],
+        #{<<"netId">> => <<"2">>, <<"router.version">> => <<"0.9.74">>},
+        Seed
+    ),
+    true = i2p_router_info:hash(StaleRI) =:= i2p_router_info:hash(RealRI),
+    AliceLocal#{
+        ri => StaleRI,
+        ri_binary => maps:get(binary, StaleRI),
+        iv => crypto:strong_rand_bytes(16),
+        port => 19150,
+        ssu2_addr => StaleAddr,
+        ssu2_family_host => <<"127.0.0.1">>
+    }.
+
+%% The SSU2 endpoint the peer manager publishes, read from the slot
+%% `i2p_peer:endpoint_unchanged/3` compares an observation against:
+%% `{ok, Host, Port}` with `Port` as an integer, or `undefined` when there is no
+%% slot at all — a different answer from "published, and already correct", which
+%% is what the publication cases have to tell apart.
+published_ssu2_endpoint(Peer) ->
+    #{local := Local} = sys:get_state(Peer),
+    case maps:get(ssu2_addr, Local, undefined) of
+        #{options := #{<<"host">> := Host, <<"port">> := Port}} ->
+            {ok, Host, binary_to_integer(Port)};
+        _ ->
+            undefined
+    end.
+
+%% The same endpoint read from the RouterInfo itself — the artifact a floodfill
+%% stores, and what the ticket asks to see updated. `error` (or a non-published
+%% answer) when the RouterInfo carries no dialable SSU2 address, which is the
+%% shape a rebuild under `ssu2 = no_udp` produces and the reason the publication
+%% cases set `ssu2 = enable_udp` before rebuilding.
+published_ri_endpoint(Peer) ->
+    #{local := #{ri := RI}} = sys:get_state(Peer),
+    case i2p_router_info:ssu2_address_options(RI) of
+        {ok, #{published := true, host := Host, port := Port}} -> {ok, Host, Port};
+        Other -> Other
+    end.
 
 %% Like `peer_local/0`, but the published SSU2 address advertises `Port` —
 %% so a selection fixture can point a candidate at a dead endpoint.
