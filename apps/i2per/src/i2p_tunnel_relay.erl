@@ -89,10 +89,12 @@ handle_routed_i2np(_ConnPid, _PeerHash, #{type := 19} = Msg, State) ->
 handle_routed_i2np(ConnPid, PeerHash, #{type := 11, body := GarlicBody}, State) ->
     case unwrap_garlic_cloves(GarlicBody, State) of
         {ok, Cloves, State1} ->
+            i2p_log:debug(garlic_unwrapped, #{clove_count => length(Cloves), from => PeerHash}),
             dispatch_garlic_cloves(ConnPid, PeerHash, Cloves, State1);
         error ->
             %% Direct-delivery garlic we cannot open may still be an
             %% end-to-end client payload addressed to a SAM destination.
+            i2p_log:debug(garlic_unwrap_failed, #{from => PeerHash, body_bytes => byte_size(GarlicBody)}),
             try_stream_delivery(GarlicBody),
             State
     end;
@@ -197,11 +199,14 @@ handle_stb(Msg, #{local := Local} = State) ->
                 )
             of
                 error ->
+                    i2p_log:debug(stb_process_failed, #{our_hash => OurHash, records => length(Records)}),
                     State;
                 {ok, HopInfo} ->
+                    i2p_log:debug(stb_processed, #{our_hash => OurHash, next => maps:get(next_hash, HopInfo, none), is_end => maps:get(is_end, HopInfo, false)}),
                     seal_and_forward(Msg, HopInfo, Records, State)
             end;
         error ->
+            i2p_log:debug(stb_decode_failed, #{}),
             State
     end.
 
@@ -253,7 +258,8 @@ forward_stb(Msg, HopInfo, Records1, State) ->
     Num = length(Records1),
     ForwardMsg = Msg#{
         body := <<Num:8, (iolist_to_binary(Records1))/binary>>,
-        msg_id => maps:get(send_msg_id, HopInfo, maps:get(msg_id, Msg))
+        msg_id => maps:get(send_msg_id, HopInfo, maps:get(msg_id, Msg)),
+        expiration => maps:get(expiration, Msg, erlang:system_time(second) + 60)
     },
     NextHash = maps:get(next_hash, HopInfo),
     %% Same reasoning as `f:send_tunnel_data/2`: only the existence check is
@@ -558,6 +564,17 @@ dispatch_local_message(StdMsg, State) ->
     case i2p_i2np:decode_std(StdMsg) of
         {ok, #{type := 11, body := GarlicBody}} ->
             dispatch_inbound_garlic(GarlicBody, State);
+        {ok, #{type := 26} = Msg} ->
+            %% A ShortTunnelBuildReply for one of our outbound builds arrived
+            %% through an inbound reply tunnel (type 26 is eI2NPShortTunnelBuildReply).
+            i2p_tunnel_build:handle_otbrm(Msg, State);
+        {ok, #{type := 25, msg_id := MsgID} = Msg} ->
+            %% A returning ShortTunnelBuild for our inbound build, or a transit
+            %% build forwarded to us over a tunnel.
+            case is_map_key(MsgID, map_get(pending_in, State)) of
+                true -> i2p_tunnel_build:handle_returned_stb(Msg, State);
+                false -> handle_stb(Msg, State)
+            end;
         {ok, #{type := 10} = Msg} ->
             %% A DeliveryStatus for us: a 0.9.68 tunnel-test receipt when it
             %% matches an outstanding test (see `m:i2p_tunnel_srv`).

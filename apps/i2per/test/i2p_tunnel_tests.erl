@@ -154,9 +154,11 @@ gateway_local_single_fragment_test() ->
     ?assertEqual(1028, byte_size(WireMsg)),
     <<GotTID:32/big, IV:16/binary, EncPayload:1008/binary>> = WireMsg,
     ?assertEqual(TunnelID, GotTID),
-    %% Verify checksum: EncPayload = checksum(4) + rest(1004)
+    %% Verify checksum: the first 4 bytes of SHA-256(fragments || IV), where
+    %% the fragments start after the 0x00 delimiter (i2pd's convention).
     <<Cksum:4/binary, Rest:1004/binary>> = EncPayload,
-    Hash = crypto:hash(sha256, <<Rest/binary, IV/binary>>),
+    [_, Fragments] = binary:split(Rest, <<0>>),
+    Hash = crypto:hash(sha256, <<Fragments/binary, IV/binary>>),
     <<CksumExpected:4/binary, _/binary>> = Hash,
     ?assertEqual(CksumExpected, Cksum).
 

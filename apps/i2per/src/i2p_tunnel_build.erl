@@ -717,7 +717,7 @@ build_plaintext_records(TunnelIds, HopHashes, ReplyHash, ReplyTunID, Len, MsgID)
                 false ->
                     NextID = lists:nth(I + 2, TunnelIds),
                     NextHash = lists:nth(I + 2, HopHashes),
-                    i2p_tunnel:build_request_record(RecvID, NextID, NextHash, Opts)
+                    i2p_tunnel:build_request_record(RecvID, NextID, NextHash, Opts#{msg_id => MsgID})
             end
         end,
         lists:zip(lists:seq(0, Len - 1), lists:zip(TunnelIds, HopHashes))
@@ -801,7 +801,8 @@ build_inbound_plaintext_records(TunnelIds, HopHashes, OurHash, Len, MsgID) ->
                     NextID = lists:nth(I + 2, TunnelIds),
                     NextHash = lists:nth(I + 2, HopHashes),
                     i2p_tunnel:build_request_record(RecvID, NextID, NextHash, #{
-                        gateway => Gateway
+                        gateway => Gateway,
+                        msg_id => MsgID
                     })
             end
         end,

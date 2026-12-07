@@ -572,7 +572,10 @@ gateway(TunnelID, DeliveryType, Target, Msg, State) ->
         DeliveryType, Target, Remaining, FragNum, MsgID
     ),
     IV = crypto:strong_rand_bytes(16),
-    Checksum = checksum(PayloadBody, IV),
+    %% The checksum covers the fragment bytes only (after the 0x00 delimiter),
+    %% as i2pd does: SHA256(fragments || IV)[0..3].
+    {_, Fragments} = split_delimiter(PayloadBody),
+    Checksum = checksum(Fragments, IV),
     EncPayload = <<Checksum/binary, PayloadBody/binary>>,
     {ok, <<TunnelID:32/big, IV/binary, EncPayload/binary>>, State1#{
         fragment_num => FragNum + 1, msg_id => MsgID1
@@ -642,17 +645,24 @@ parse_tunnel_data(Payload, IV, FragMap) when
     byte_size(IV) =:= 16
 ->
     <<Cksum:4/binary, Rest/binary>> = Payload,
-    %% Stays a case: Cksum is already bound, so this branch is an equality
-    %% test — a head clause here would silently rebind it instead.
-    case checksum(Rest, IV) of
-        Cksum ->
-            case parse_fragments(Rest, FragMap, []) of
-                {ok, Fragments, FragMap1} ->
-                    {ok, Fragments, FragMap1};
-                error ->
+    %% The checksum covers the fragment bytes only (after the 0x00 delimiter),
+    %% as i2pd does: SHA256(fragments || IV)[0..3].
+    case split_delimiter(Rest) of
+        {_, Fragments0} ->
+            %% Stays a case: Cksum is already bound, so this branch is an
+            %% equality test — a head clause here would silently rebind it.
+            case checksum(Fragments0, IV) of
+                Cksum ->
+                    case parse_delivery_instructions(Fragments0, FragMap, []) of
+                        {ok, Fragments, FragMap1} ->
+                            {ok, Fragments, FragMap1};
+                        error ->
+                            error
+                    end;
+                _ ->
                     error
             end;
-        _ ->
+        error ->
             error
     end;
 parse_tunnel_data(_, _, _) ->
@@ -920,19 +930,13 @@ fragment_header(router, _Hash, FragNum, false, _IsFrag, MsgID) when FragNum > 0 
 %% parse_fragments/3 — parse the delivery instructions and fragments from the
 %% payload body (after checksum). Scans for the 0x00 delimiter, then parses
 %% one or more delivery instructions.
-parse_fragments(Payload, FragMap, Acc) ->
-    case scan_delimiter(Payload) of
-        {ok, Instructions} ->
-            parse_delivery_instructions(Instructions, FragMap, Acc);
-        error ->
-            error
+%% split_delimiter/1 — split the payload at the first 0x00 byte: returns the
+%% padding before it and the fragment bytes after it.
+split_delimiter(Bin) ->
+    case binary:split(Bin, <<0>>) of
+        [Padding, Fragments] -> {Padding, Fragments};
+        _ -> error
     end.
-
-%% scan_delimiter/1 — find the first 0x00 byte in the payload (the delimiter
-%% between nonzero padding and the instructions).
-scan_delimiter(<<>>) -> error;
-scan_delimiter(<<0:8, Rest/binary>>) -> {ok, Rest};
-scan_delimiter(<<_:8, Rest/binary>>) -> scan_delimiter(Rest).
 
 %% parse_delivery_instructions/3 — parse one or more fragments from the
 %% instructions portion (after the 0x00 delimiter).

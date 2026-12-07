@@ -516,6 +516,7 @@ init([]) ->
     put(?LOAD_ERROR, false),
     case maybe_load(Store0, Counters) of
         {{Store1, Counters1}, ok} ->
+            publish_table(Store1),
             schedule_autosave(),
             schedule_expiry(),
             {ok, {Store1, Counters1}};
