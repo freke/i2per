@@ -69,7 +69,27 @@ SSU2 additionally carries `preferred` (whether it is dialled first) and
 `active` is an instant's count rather than a cumulative total, so it belongs
 beside `counters` in the read API rather than inside it.
 """.
--spec status() -> #{ntcp2 => map(), ssu2 => map()}.
+-type ntcp2_status_entry() :: #{
+    protocol := tcp,
+    configured := boolean(),
+    serving := boolean(),
+    host := term(),
+    port := term(),
+    active := non_neg_integer(),
+    limit := non_neg_integer()
+}.
+-type ssu2_status_entry() :: #{
+    protocol := udp,
+    configured := boolean(),
+    serving := boolean(),
+    preferred := boolean(),
+    host := term(),
+    port := term(),
+    active := non_neg_integer(),
+    limit := non_neg_integer(),
+    reachability := reachable | firewalled | unknown | not_applicable
+}.
+-spec status() -> #{ntcp2 := ntcp2_status_entry(), ssu2 := ssu2_status_entry()}.
 status() ->
     Configured = configured(),
     #{

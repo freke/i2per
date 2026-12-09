@@ -24,7 +24,7 @@ answer: this service is up, and the thing it reports on is not.
 
 -behaviour(gen_server).
 
--export([start_link/0, port/0]).
+-export([start_link/0, port/0, page_built/0]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
@@ -79,6 +79,19 @@ code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
 %% %%%%% %%% Listener %%%%% %%%
+
+-doc """
+Whether the built Svelte app exists at the resolved static root.
+
+The page is a gitignored build artifact: `scripts/build-i2per-status-web.sh`
+skips it when pnpm/node are absent, which is exactly the OTP-compat job. In
+that environment a 404 from `/` means "not built", not "route missing", so a
+caller that would otherwise assert the page -- a test -- asks this first
+instead of re-deriving the directory.
+""".
+-spec page_built() -> boolean().
+page_built() ->
+    filelib:is_regular(filename:join(static_root(), "index.html")).
 
 routes() ->
     Static = static_root(),

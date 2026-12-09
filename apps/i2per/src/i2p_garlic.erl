@@ -311,7 +311,8 @@ unwrap_router(Encrypted, RouterPriv) when is_binary(Encrypted) ->
 unwrap_router_legacy(<<EphPub:32/binary, CTAndTag/binary>>, RouterPriv) ->
     CTLen = byte_size(CTAndTag) - 16,
     case CTLen >= 0 of
-        false -> error;
+        false ->
+            error;
         true ->
             <<CT:CTLen/binary, Tag:16/binary>> = CTAndTag,
             RouterPub = i2p_crypto:x25519_public_key(RouterPriv),
@@ -321,7 +322,8 @@ unwrap_router_legacy(<<EphPub:32/binary, CTAndTag/binary>>, RouterPriv) ->
                 error -> error
             end
     end;
-unwrap_router_legacy(_, _) -> error.
+unwrap_router_legacy(_, _) ->
+    error.
 
 %%%%%%% %%% Existing Session (RGarlic) %%%%%%%
 
@@ -569,4 +571,3 @@ noise_n_garlic_init(StaticPub) ->
     {H0, Ck0} = i2p_crypto:noise_n_initialize(),
     H1 = i2p_crypto:mixhash(H0, StaticPub),
     {H1, Ck0}.
-

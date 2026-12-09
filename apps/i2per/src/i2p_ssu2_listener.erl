@@ -486,7 +486,9 @@ send_datagram(State, Endpoint, Datagram) ->
 %% The counter is the total; the warning is the only place the endpoint and the
 %% reason survive, and those are what separate "this peer's asserted endpoint is
 %% no good" from "this listener cannot source remote traffic at all".
--spec record_send_failure(term(), term(), inet | inet6 | undefined, inet | inet6) -> ok.
+-spec record_send_failure(
+    {term(), term()}, atom() | {atom(), term()}, inet | inet6 | undefined, inet | inet6
+) -> ok.
 record_send_failure(Endpoint, Reason, SockFamily, PeerFamily) ->
     ok = i2p_counters:add(ssu2_send_errors, 1),
     i2p_log:emit(
@@ -518,12 +520,9 @@ socket_family(#{socks := Socks}, Sock) ->
         [] -> undefined
     end.
 
--spec peer_family(term()) -> inet | inet6.
-peer_family({IP, _Port}) when is_tuple(IP), tuple_size(IP) == 4 -> inet;
-peer_family({IP, _Port}) when is_tuple(IP), tuple_size(IP) == 8 -> inet6;
-peer_family(IP) when is_tuple(IP), tuple_size(IP) == 4 -> inet;
-peer_family(IP) when is_tuple(IP), tuple_size(IP) == 8 -> inet6;
-peer_family(_) -> inet.
+-spec peer_family({term(), term()}) -> inet | inet6.
+peer_family({IP, _Port}) ->
+    peer_family_ip(IP).
 
 -spec peer_family_ip(term()) -> inet | inet6.
 peer_family_ip(IP) when is_tuple(IP), tuple_size(IP) == 4 -> inet;

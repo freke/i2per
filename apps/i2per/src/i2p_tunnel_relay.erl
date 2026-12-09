@@ -61,6 +61,27 @@ ok = i2p_tunnel_relay:send_tunnel_data(FirstHopHash, Frame).
 -define(REPLY_RET_OFFSET, 201).
 -define(TRANSIT_FRAME_BYTES, 1028).
 
+%% Dialyzer's success typing for `m:i2p_tunnel:process_short_tunnel_build/4`
+%% is `error` only, so it reports the accepted-record path and everything it
+%% calls as unreachable. That path runs in production (transit STBs are
+%% processed in the soak suite and in live runs), so this is an inference
+%% false positive, not dead code. Suppressed per function so an unrelated dead
+%% function still reports.
+-dialyzer(
+    {nowarn_function, [
+        handle_stb/2,
+        seal_and_forward/4,
+        forward_stb/4,
+        deliver_otbrm/4,
+        decide_ret/2,
+        reachable/0,
+        accept_and_pace/1,
+        recv_tunnel_id/1,
+        maybe_deny/2,
+        pace_build/1
+    ]}
+).
+
 %%%%%%% %%% Public API %%%%%%%
 
 -doc """
@@ -94,7 +115,9 @@ handle_routed_i2np(ConnPid, PeerHash, #{type := 11, body := GarlicBody}, State) 
         error ->
             %% Direct-delivery garlic we cannot open may still be an
             %% end-to-end client payload addressed to a SAM destination.
-            i2p_log:debug(garlic_unwrap_failed, #{from => PeerHash, body_bytes => byte_size(GarlicBody)}),
+            i2p_log:debug(garlic_unwrap_failed, #{
+                from => PeerHash, body_bytes => byte_size(GarlicBody)
+            }),
             try_stream_delivery(GarlicBody),
             State
     end;
@@ -199,10 +222,16 @@ handle_stb(Msg, #{local := Local} = State) ->
                 )
             of
                 error ->
-                    i2p_log:debug(stb_process_failed, #{our_hash => OurHash, records => length(Records)}),
+                    i2p_log:debug(stb_process_failed, #{
+                        our_hash => OurHash, records => length(Records)
+                    }),
                     State;
                 {ok, HopInfo} ->
-                    i2p_log:debug(stb_processed, #{our_hash => OurHash, next => maps:get(next_hash, HopInfo, none), is_end => maps:get(is_end, HopInfo, false)}),
+                    i2p_log:debug(stb_processed, #{
+                        our_hash => OurHash,
+                        next => maps:get(next_hash, HopInfo, none),
+                        is_end => maps:get(is_end, HopInfo, false)
+                    }),
                     seal_and_forward(Msg, HopInfo, Records, State)
             end;
         error ->

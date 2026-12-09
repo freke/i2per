@@ -847,12 +847,13 @@ resolve_local_from_disk() ->
             {ok, Host1} = validate_host(Host),
             %% Validate a separately configured published host, if any, so a
             %% NATed profile fails loudly on a bad value (#JNJ3AB6).
-            case application:get_env(i2per, published_host) of
-                {ok, PH} when is_binary(PH) ->
-                    {ok, _} = validate_host(PH);
-                _ ->
-                    ok
-            end,
+            _ =
+                case application:get_env(i2per, published_host) of
+                    {ok, PH} when is_binary(PH) ->
+                        {ok, _} = validate_host(PH);
+                    _ ->
+                        ok
+                end,
             Local = i2p_identity:build_local(Id, Host1, Port, maps:get(sign_seed, Id)),
             {ok, Local, Seeds, listen};
         _ ->

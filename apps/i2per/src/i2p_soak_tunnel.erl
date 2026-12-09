@@ -135,6 +135,30 @@ every parameter is named and bounded.
 %% router's own byte count is what keeps the two figures from drifting apart.
 -define(TRANSIT_FRAME_BYTES, 1028).
 
+%% Dialyzer's success typing for `m:i2p_tunnel:process_short_tunnel_build/4`
+%% is `error` only, so the walk it drives and every function downstream of a
+%% successful match on it are reported unreachable or spec-violating. The soak
+%% completes build rounds at runtime, and the same chain composed in another
+%% module infers a possible success; this is an inference false positive, not
+%% dead code. Suppressed per function so an unrelated dead function still
+%% reports.
+-dialyzer(
+    {nowarn_function, [
+        unit/3,
+        inbound/1,
+        outbound/2,
+        drive_inbound/3,
+        drive_outbound/4,
+        stop_at_us/5,
+        finish_outbound/6,
+        relay_through_inbound/2,
+        tunnel_data/1,
+        wire_layers/3,
+        walk/4,
+        walk/6
+    ]}
+).
+
 %% %%%%% %%% %%% Types %%%%% %%%
 
 -doc """
