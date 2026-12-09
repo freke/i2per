@@ -1733,14 +1733,22 @@ pool_queues_builds_to_target(_Config) ->
     try
         ok = application:set_env(?APP, tunnel_pool, #{outbound => 1, inbound => 1}),
         seed_netdb(3),
+        Before = reply_peer_requests(),
         i2p_tunnel_srv ! pool_tick,
         #{pending := Pending, pending_in := PendingIn} = i2p_tunnel_srv:status(),
         ?assertEqual(#{}, Pending),
         ?assertEqual(1, maps:size(PendingIn)),
+        %% The inbound build asked for a session with its nearest hop; the
+        %% hop that hands the reply back must be able to reach us. The stored
+        %% router_hashes are farthest-first, so the nearest is the last.
+        [InBuild] = maps:values(PendingIn),
+        ?assertEqual(lists:last(maps:get(router_hashes, InBuild)), maps:get(reply_hop, InBuild)),
+        ?assertEqual(1, reply_peer_requests() - Before),
         i2p_tunnel_srv ! pool_tick,
         #{pending := Pending2, pending_in := PendingIn2} = i2p_tunnel_srv:status(),
         ?assertEqual(#{}, Pending2),
-        ?assertEqual(1, maps:size(PendingIn2))
+        ?assertEqual(1, maps:size(PendingIn2)),
+        ?assertEqual(1, reply_peer_requests() - Before)
     after
         stop_tunnel_srv(Pid)
     end.
@@ -1777,15 +1785,22 @@ pool_direct_reply_after_timeout_streak(_Config) ->
         ok = application:set_env(?APP, tunnel_pool, #{outbound => 1, inbound => 1}),
         seed_netdb(4),
         ok = inject_build_backoff(client, backoff_entry(3)),
+        Before = reply_peer_requests(),
         i2p_tunnel_srv ! pool_tick,
         #{pending := Pending, pending_in := PendingIn} = i2p_tunnel_srv:status(),
         ?assertEqual(1, maps:size(Pending)),
         ?assertEqual(1, maps:size(PendingIn)),
+        %% Two last-mile requests: the inbound build's nearest hop and the
+        %% OBEP of the outbound build whose reply path is direct.
+        ?assertEqual(2, reply_peer_requests() - Before),
         [OutBuild] = maps:values(Pending),
         ?assertEqual(
             {maps:get(hash, Local), 0},
             maps:get(reply_path, OutBuild)
-        )
+        ),
+        %% The requested session is with the tunnel endpoint (the OBEP), which
+        %% the farthest-first router_hashes list stores last.
+        ?assertEqual(lists:last(maps:get(router_hashes, OutBuild)), maps:get(reply_hop, OutBuild))
     after
         stop_tunnel_srv(Pid)
     end.
@@ -1942,6 +1957,11 @@ inject_build_backoff(Pool, Entry) ->
         State#{build_backoff := maps:put(Pool, Entry, Backoffs)}
     end),
     ok.
+
+%% reply_peer_requests/0 - cumulative count of last-mile session requests,
+%% read from the counter the build path bumps.
+reply_peer_requests() ->
+    maps:get(tunnel_build_reply_peer_requests, i2p_counters:snapshot(), 0).
 
 %% backoff_entry/1 — a timeout streak with no ticks left paused, so the next
 %% pool tick actually runs its arms.

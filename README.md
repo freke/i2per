@@ -528,7 +528,10 @@ I2PD_BIN=/path/to/i2pd scripts/interop_i2pd.sh
 This starts a local i2pd, runs the NTCP2 and SSU2 interoperability cases, and
 removes the temporary instances. It contacts an external service and is never
 part of the normal gate. `just live-smoke` is an offline self-check. Use
-`just live-smoke --live` only when joining the real I2P network is intended.
+`just live-smoke flags="--live"` only when joining the real I2P network is
+intended: it binds the router's listeners, enables SSU2, configures a small
+tunnel pool, and fails when no tunnel was built in a window of two minutes or
+more.
 
 ## Release limitations
 

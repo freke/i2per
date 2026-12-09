@@ -8,6 +8,13 @@ CI refuses a tag that disagrees.
 
 ### Changed
 
+- `just live-smoke` with `--live` now runs the shape of a deployed router
+  instead of the hermetic self-dial: listeners bind all interfaces, SSU2 is
+  enabled and a small tunnel pool is configured, so external-address discovery,
+  peer tests and tunnel builds are exercised. The live gate also fails when a
+  window of at least two minutes builds no tunnel; peer count alone used to
+  report success with zero tunnels (#37KT3WX).
+
 - `router.version` is now `0.9.66` (was `0.9.65`): 0.9.46 (ECIES replies),
   0.9.65 (Prop168 STB bandwidth), 0.9.66 (LS2 service records, Proposal 167)
   and 0.9.68 (tunnel testing) are implemented. Service records live in the LS2
@@ -74,6 +81,14 @@ CI refuses a tag that disagrees.
   (#JD5CHPH).
 
 ### Fixed
+
+- Tunnel builds on a firewalled router could never complete: the nearest hop
+  (and the OBEP under the direct reply fallback) must hand the build reply to
+  us directly, and with no session to us it drops the message, because our
+  unpublished RouterInfo advertises no dialable address. The build path now
+  asks the peer manager for a session with that hop as the request goes out, so
+  the dial runs while the build travels the path. Counted as
+  `tunnel_build_reply_peer_requests` (#37KT3WX).
 
 - Ordinary-session SSU2 external-address observations now move only the host
   of the published RouterInfo, never the port. A peer's view of our source port

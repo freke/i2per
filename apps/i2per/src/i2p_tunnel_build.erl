@@ -279,13 +279,23 @@ do_build_inbound(
                     },
                     GarlicMsg = i2p_garlic:wrap_router([GarlicClove], IbgwPub),
                     i2p_peer:send_when_ready(IbgwHash, GarlicMsg),
+                    %% The nearest hop (the last record's next hop) is the one
+                    %% that hands the returning STB to us directly. With no
+                    %% session to us it can only do that by dialing our
+                    %% RouterInfo, and a firewalled RI advertises nothing
+                    %% dialable, so the reply is dropped unless a session
+                    %% already exists. Ask for one now; the dial runs while
+                    %% the request travels the path.
+                    NearestHash = hd(SelectedHashes),
+                    request_reply_peer(NearestHash),
                     TimerRef = erlang:send_after(?BUILD_TIMEOUT_MS, self(), {build_timeout, MsgID}),
                     Build = #{
                         tunnel_ids => TunnelIds,
                         router_hashes => lists:reverse(SelectedHashes),
                         hop_keys => HopKeys,
                         timer_ref => TimerRef,
-                        pool => Pool
+                        pool => Pool,
+                        reply_hop => NearestHash
                     },
                     State#{
                         pending_in := maps:put(MsgID, Build, PendingIn),
@@ -582,6 +592,16 @@ direct_reply_allowed(Pool, State) ->
     Entry = maps:get(Pool, Backoffs, #{failures => 0}),
     maps:get(failures, Entry, 0) >= ?BACKOFF_AFTER.
 
+%% request_reply_peer/1 - ask the peer manager for a session with the hop
+%% that must deliver a build reply to us. `i2p_peer:publish/1` is a cast whose
+%% handler does the NetDb-aware demand dial, so this never blocks the tunnel
+%% manager on the peer manager (which calls back into it). Counted so a live
+%% run can tell whether the last-mile dial was even requested.
+-spec request_reply_peer(i2p_crypto:hash()) -> ok.
+request_reply_peer(Hash) ->
+    i2p_counters:add(tunnel_build_reply_peer_requests, 1),
+    i2p_peer:publish(Hash).
+
 -spec do_build_outbound(
     [i2p_crypto:hash()],
     non_neg_integer(),
@@ -619,6 +639,16 @@ do_build_outbound(SelectedHashes, Base, {ReplyHash, ReplyTunID}, State, Len, Poo
             },
             GarlicMsg = i2p_garlic:wrap_router([GarlicClove], FirstPub),
             i2p_peer:send_when_ready(FirstHash, GarlicMsg),
+            %% A direct reply path names our own router, so the endpoint
+            %% record's hop (the OBEP, first in the distance-ordered list
+            %% because the records are built reversed) is the one that must
+            %% reach us. Same last-mile guarantee as the inbound build's
+            %% nearest hop.
+            ObepHash = hd(SelectedHashes),
+            case ReplyHash =:= maps:get(hash, maps:get(local, State)) of
+                true -> request_reply_peer(ObepHash);
+                false -> ok
+            end,
             TimerRef = erlang:send_after(?BUILD_TIMEOUT_MS, self(), {build_timeout, MsgID}),
             Build = #{
                 tunnel_ids => TunnelIds,
@@ -626,7 +656,8 @@ do_build_outbound(SelectedHashes, Base, {ReplyHash, ReplyTunID}, State, Len, Poo
                 hop_keys => CreatorHops,
                 timer_ref => TimerRef,
                 pool => Pool,
-                reply_path => {ReplyHash, ReplyTunID}
+                reply_path => {ReplyHash, ReplyTunID},
+                reply_hop => ObepHash
             },
             State#{
                 pending := maps:put(MsgID, Build, Pending),

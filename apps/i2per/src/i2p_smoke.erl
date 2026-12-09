@@ -54,6 +54,9 @@ must actually be reachable for remote peers to appear.
     port := inet:port_number(),
     live => boolean(),
     host => binary(),
+    listen_host => binary(),
+    ssu2 => term(),
+    tunnel_pool => map(),
     reseed => term(),
     profile => firewalled | reachable | published_private
 }.
@@ -76,9 +79,13 @@ Boot a throwaway router and leave it running.
 
 Input: `Opts` — `data_dir` (temp identity dir, **required**), `port` (local NTCP2
 port, **required**), `live` (reseed the real network when `true`; see the module
-doc for the hermetic default), `host` (listening address, default
-`<<"127.0.0.1">>`), `reseed`, `discovery_kick_ms`, `window_ms` (unused here; see
-the note on `t:opts/0` for why it is required anyway).
+doc for the hermetic default), `host` (published address, default
+`<<"127.0.0.1">>`), `listen_host` (bind address, default `<<"127.0.0.1">>`),
+`ssu2` (the UDP transport setting, e.g. `prefer_udp`; absent keeps the router
+default), `tunnel_pool` (a pool targets map; absent keeps the router default,
+which builds no tunnels without client demand), `reseed`, `discovery_kick_ms`,
+`window_ms` (unused here; see the note on `t:opts/0` for why it is required
+anyway).
 Output: `ok`.
 
 **Extracted from `f:report/1` so the soak does not repeat it.** The twelve
@@ -116,6 +123,9 @@ boot(Opts) ->
     ok = application:set_env(i2per, seeds, Seeds),
     ok = application:set_env(i2per, host, Host),
     ok = application:set_env(i2per, port, Port),
+    ok = set_optional_env(listen_host, Opts),
+    ok = set_optional_env(ssu2, Opts),
+    ok = set_optional_env(tunnel_pool, Opts),
     AllowPrivate =
         case Live of
             false -> true;
@@ -137,6 +147,16 @@ boot(Opts) ->
         end,
     {ok, _} = application:ensure_all_started(i2per),
     ok.
+
+%% Set one app env only when the caller supplied it, so a smoke that does not
+%% mention a key keeps the router's own default instead of overriding it with
+%% a harness guess.
+-spec set_optional_env(atom(), opts()) -> ok.
+set_optional_env(Key, Opts) ->
+    case maps:find(Key, Opts) of
+        {ok, Value} -> application:set_env(i2per, Key, Value);
+        error -> ok
+    end.
 
 -doc """
 Stop a router booted by `f:boot/1`.

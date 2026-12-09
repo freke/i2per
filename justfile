@@ -190,9 +190,11 @@ bench-sched-latency:
     ERL_FLAGS="${SCHED_FLAGS:-}" escript bench/bench_sched_latency.escript $args
 
 # Live-network smoke: boot a throwaway router and emit the network observables
-# (peers / dialed / netdb_router_info_growth / transit_relayed_tunnels) as JSON.
-# Hermetic by default (self-seed, offline); pass --live for a real join from a
-# routable host.
+# (peers / dialed / netdb_router_info_growth / tunnels / transit) as JSON.
+# Hermetic by default (self-seed, offline); pass --live for a real join. A live
+# run binds all interfaces, enables SSU2 and configures a small tunnel pool, and
+# exits non-zero unless peers, NetDb growth and (window >= 120s) built tunnels
+# are all nonzero.
 #
 # **Named `live-smoke`, not `smoke`.** `smoke` reads as "the quick test tier",
 # and this is the opposite: it boots a real router, and with `--live` it joins

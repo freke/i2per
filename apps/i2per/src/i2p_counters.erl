@@ -530,6 +530,14 @@ counters() ->
         tunnels_expired_inbound,
         tunnels_expired_outbound,
 
+        %% One per tunnel build that asked the peer manager for a session with
+        %% the hop that must hand the build reply to us directly: the nearest
+        %% hop of an inbound build, or the OBEP of an outbound build using the
+        %% direct reply fallback. A firewalled RouterInfo is not dialable, so
+        %% without an existing session that hop drops the reply and the build
+        %% times out; this counts the repair attempts, not their outcome.
+        tunnel_build_reply_peer_requests,
+
         %% %%%%% Peer test / Charlie selection %%%%%
         %%
         %% NetDb-driven Charlie selection (0.6.0): attempted on every inbound
