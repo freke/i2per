@@ -147,6 +147,8 @@ stop_sam_sup() ->
 with_fake_client(Fun) ->
     %% `code:which/1` answers `cover_compiled` under `eunit --cover`, so take
     %% the object code instead of reading a file path.
+    CoverCompiled = code:which(i2p_client) =:= cover_compiled,
+    CoverFile = maybe_export_cover(CoverCompiled),
     {i2p_client, OrigBin, OrigPath} = code:get_object_code(i2p_client),
     Forms = [
         {attribute, 1, module, i2p_client},
@@ -165,8 +167,31 @@ with_fake_client(Fun) ->
         Fun()
     after
         code:purge(i2p_client),
-        code:load_binary(i2p_client, OrigPath, OrigBin)
+        code:load_binary(i2p_client, OrigPath, OrigBin),
+        reinstate_cover(CoverCompiled, CoverFile)
     end.
+
+%% Loading a module over a cover-compiled one drops it from cover's set and
+%% resets its counters. Re-instrument it and add the counters saved before the
+%% swap back, so the modules that ran earlier still report their coverage.
+maybe_export_cover(false) ->
+    undefined;
+maybe_export_cover(true) ->
+    File = filename:join(
+        os:getenv("TMPDIR", "/tmp"),
+        "i2p_client_cover_" ++
+            integer_to_list(erlang:unique_integer([positive])) ++ ".coverdata"
+    ),
+    ok = cover:export(File),
+    File.
+
+reinstate_cover(false, _File) ->
+    ok;
+reinstate_cover(true, File) ->
+    {ok, _} = cover:compile_beam(i2p_client),
+    ok = cover:import(File),
+    _ = file:delete(File),
+    ok.
 
 %% close_session/1 returns when the reply is sent, not when the process has
 %% gone, so the death is a short wait rather than an assertion on the next line.
@@ -177,6 +202,107 @@ wait_until_dead(Pid, Attempts) ->
         true ->
             timer:sleep(10),
             wait_until_dead(Pid, Attempts - 1);
+        false ->
+            ok
+    end.
+
+%% Unsupported requests, casts and plain messages leave the session running
+%% and answer predictably.
+unhandled_messages_test() ->
+    {ok, Pid, _DestB64} = i2p_sam_api:create_session(),
+    try
+        ?assertEqual({error, not_implemented}, gen_server:call(Pid, no_such_request)),
+        ok = gen_server:cast(Pid, no_such_cast),
+        Pid ! no_such_info,
+        timer:sleep(20),
+        ?assert(is_process_alive(Pid))
+    after
+        i2p_sam_api:close_session(Pid)
+    end.
+
+%% Stream events for a registered connection are forwarded to its owner, and
+%% an ephemeral session stops itself when the last connection ends.
+ephemeral_session_forwards_events_and_stops_test() ->
+    {ok, Pid, _DestB64} = i2p_sam_api:create_session(#{ephemeral => true}),
+    FakeConn = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Owner = self(),
+    try
+        %% Only the session may write its own state, so inject the connection
+        %% through sys: the fun below runs in the session's process.
+        sys:replace_state(Pid, fun(S) -> S#{conns => #{FakeConn => Owner}} end),
+        Pid ! {stream_started, FakeConn, 1},
+        Pid ! {stream_data, FakeConn, <<"bytes">>},
+        receive
+            {stream_data, FakeConn, <<"bytes">>} -> ok
+        after 2000 ->
+            error(not_forwarded)
+        end,
+        Pid ! {stream_established, FakeConn, <<"peer">>},
+        receive
+            {stream_established, FakeConn, <<"peer">>} -> ok
+        after 2000 ->
+            error(not_forwarded)
+        end,
+        Pid ! {stream_closed, FakeConn},
+        receive
+            {stream_closed, FakeConn} -> ok
+        after 2000 ->
+            error(not_forwarded)
+        end,
+        wait_until_dead(Pid, 100)
+    after
+        catch i2p_sam_api:close_session(Pid),
+        exit(FakeConn, kill)
+    end.
+
+%% A session its caller owns keeps running when a connection resets or dies;
+%% a DOWN from a monitor it does not know is ignored.
+caller_owned_session_survives_conn_events_test() ->
+    {ok, Pid, _DestB64} = i2p_sam_api:create_session(),
+    FakeConn = spawn(fun() ->
+        receive
+            stop -> ok
+        end
+    end),
+    Owner = self(),
+    try
+        %% The monitor is created inside the session's process (the sys fun
+        %% runs there): a monitor belongs to its creator, so only then does the
+        %% DOWN actually arrive at the session.
+        sys:replace_state(Pid, fun(S) ->
+            Mon = erlang:monitor(process, FakeConn),
+            S#{conns => #{FakeConn => Owner}, monitors => #{FakeConn => Mon}}
+        end),
+        Pid ! {stream_reset, FakeConn},
+        receive
+            {stream_reset, FakeConn} -> ok
+        after 2000 ->
+            error(not_forwarded)
+        end,
+        ?assert(is_process_alive(Pid)),
+        exit(FakeConn, kill),
+        %% The session forgot the dead connection's monitor and kept running.
+        wait_until_monitor_gone(Pid, FakeConn, 100),
+        ?assert(is_process_alive(Pid)),
+        %% And a DOWN from a monitor it does not know is ignored.
+        Pid ! {'DOWN', make_ref(), process, self(), noproc},
+        _ = sys:get_state(Pid),
+        ?assert(is_process_alive(Pid))
+    after
+        i2p_sam_api:close_session(Pid)
+    end.
+
+wait_until_monitor_gone(_Pid, _Conn, 0) ->
+    ?assert(false);
+wait_until_monitor_gone(Pid, Conn, Attempts) ->
+    case maps:is_key(Conn, maps:get(monitors, sys:get_state(Pid), #{})) of
+        true ->
+            timer:sleep(10),
+            wait_until_monitor_gone(Pid, Conn, Attempts - 1);
         false ->
             ok
     end.
