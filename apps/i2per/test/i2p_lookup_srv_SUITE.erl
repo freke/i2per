@@ -12,6 +12,7 @@
     chase_after_search_reply/1,
     responder_answers_into_reply_tunnel/1,
     raw_leasesets_served/1,
+    v1_leaseset_served/1,
     exploratory_pool_used_for_lookup/1,
     reply_with_no_outbound_tunnel_is_dropped_not_raised/1
 ]).
@@ -25,6 +26,7 @@ all() ->
         chase_after_search_reply,
         responder_answers_into_reply_tunnel,
         raw_leasesets_served,
+        v1_leaseset_served,
         exploratory_pool_used_for_lookup,
         reply_with_no_outbound_tunnel_is_dropped_not_raised
     ].
@@ -138,6 +140,32 @@ raw_leasesets_served(_Config) ->
         {_Target7, StoreMsg7, _Frag7, _Seen7} = await_routed_store(Seen5),
         {ok, #{key := Key7, store_type := 7, data := Bin7}} =
             i2p_i2np:decode_db_store(maps:get(body, StoreMsg7))
+    after
+        teardown()
+    end.
+
+%% A stored v1 LeaseSet (store type 1) is served back with its own store type
+%% and bytes. This is the half of the LeaseSet v1 row that receive/store tests
+%% cannot reach: `lookup_reply/3` falls through find_ls to find_ls_v1, the reply
+%% is built by the ls1 clause, and a client that already has it gets it from
+%% `f:i2p_lookup_srv:find_ls_v1/2`'s cache without a network round.
+v1_leaseset_served(_Config) ->
+    setup(),
+    try
+        RequesterHash = crypto:strong_rand_bytes(32),
+        _ = dest_hash(),
+        {Key, Bin} = v1_lease_for_dest(),
+        {ok, added} = i2p_netdb_srv:store_ls_v1_binary(Bin, erlang:system_time(second)),
+
+        %% Client side: a cached v1 LeaseSet resolves without a lookup.
+        {ok, _} = i2p_lookup_srv:find_ls_v1(Key),
+
+        %% Responder side: the DatabaseLookup for it is answered with a
+        %% type-1 DatabaseStore carrying the stored bytes.
+        ok = i2p_peer:tunnel_lookup_reply(lookup_for(Key, RequesterHash), a_hash()),
+        {_Target, StoreMsg, _Frag, _Seen} = await_routed_store(0),
+        {ok, #{key := Key, store_type := 1, data := Bin}} =
+            i2p_i2np:decode_db_store(maps:get(body, StoreMsg))
     after
         teardown()
     end.
@@ -475,6 +503,22 @@ lease_for_dest() ->
     i2p_leaset:build(
         maps:get(identity, D), NowSec, 7, Leases, maps:get(sign_priv, D)
     ).
+
+%% A v1 LeaseSet for the destination `dest_hash/0` just made, as raw signed
+%% content (the store type byte is external): the destination hash and the
+%% bytes a responder would serve.
+v1_lease_for_dest() ->
+    D = get(dest),
+    Identity = maps:get(identity, D),
+    DestBin = i2p_keys:to_binary(Identity),
+    EncKey = crypto:strong_rand_bytes(256),
+    SignPub = i2p_keys:signing_key(Identity),
+    Gateway = crypto:strong_rand_bytes(32),
+    EndDate = (erlang:system_time(second) + 3600) * 1000,
+    Lease = <<Gateway/binary, 9876:32/big, EndDate:64/big>>,
+    SignedData = <<DestBin/binary, EncKey/binary, SignPub/binary, 1:8, Lease/binary>>,
+    Sig = i2p_crypto:ed25519_sign(SignedData, maps:get(sign_priv, D)),
+    {i2p_keys:hash(Identity), <<SignedData/binary, Sig/binary>>}.
 
 spawn_waiter() ->
     TestPid = self(),
