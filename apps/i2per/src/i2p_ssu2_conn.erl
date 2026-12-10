@@ -962,6 +962,7 @@ on_packet(Packet, State = #{phase := established}) ->
 %% protocol violation, with the responder's reason discarded. `shutdown` so
 %% the temporary child leaves no crash report; `m:i2p_peer` unwraps the reason
 %% into its `ssu2_dial_parked` event.
+-spec retry_rejected(map(), map()) -> no_return().
 retry_rejected(Retry, State) ->
     Reason =
         case lists:keyfind(termination, 1, maps:get(blocks, Retry, [])) of
