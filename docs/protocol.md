@@ -2135,7 +2135,9 @@ Alice-outbound initiation is implemented. The coordinator now selects a
 qualifying Charlie from the NetDb automatically (SSU2 address with the `B`
 peer-test capability and a published host/port, uniform random, one per cycle,
 per-Alice 60s rate limit, code-2 reject on failure); the manual `dial_charlie/3`
-path remains for tests and operators.
+path remains for tests and operators. The rate-limit window is overridable via
+the `alice_rate_limit_ms` (`i2per` env) seam so a test can prove it without
+waiting a real minute; 0 disables it.
 
 ##### Peer Test block (type 10)
 
