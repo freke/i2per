@@ -11,6 +11,7 @@
     ls_lookup_via_tunnels/1,
     chase_after_search_reply/1,
     responder_answers_into_reply_tunnel/1,
+    raw_leasesets_served/1,
     exploratory_pool_used_for_lookup/1,
     reply_with_no_outbound_tunnel_is_dropped_not_raised/1
 ]).
@@ -23,6 +24,7 @@ all() ->
         ls_lookup_via_tunnels,
         chase_after_search_reply,
         responder_answers_into_reply_tunnel,
+        raw_leasesets_served,
         exploratory_pool_used_for_lookup,
         reply_with_no_outbound_tunnel_is_dropped_not_raised
     ].
@@ -93,17 +95,7 @@ responder_answers_into_reply_tunnel(_Config) ->
         added = i2p_netdb_srv:store_ls(LS, erlang:system_time(second)),
 
         RequesterHash = crypto:strong_rand_bytes(32),
-        Parsed = #{
-            key => DHash,
-            from => RequesterHash,
-            flags => i2p_i2np:lookup_type_leaseset() bor 16#01,
-            type => leaseset,
-            encrypted => false,
-            delivery => #{tunnel_id => 4242},
-            excluded => [],
-            reply_encryption => <<>>
-        },
-        ok = i2p_peer:tunnel_lookup_reply(Parsed, a_hash()),
+        ok = i2p_peer:tunnel_lookup_reply(lookup_for(DHash, RequesterHash), a_hash()),
 
         {Target, StoreMsg, Frag, _Seen} = await_routed_store(0),
         Target = hop1_hash(),
@@ -118,6 +110,34 @@ responder_answers_into_reply_tunnel(_Config) ->
         }} = i2p_i2np:decode_db_store(maps:get(body, StoreMsg)),
         DHash = Key,
         LsBin = i2p_leaset:to_binary(LS)
+    after
+        teardown()
+    end.
+
+%% Raw LeaseSets (types 5 and 7) are served back verbatim: the DatabaseStore
+%% reply carries the stored bytes under the matching store type.
+raw_leasesets_served(_Config) ->
+    setup(),
+    try
+        RequesterHash = crypto:strong_rand_bytes(32),
+
+        Key5 = crypto:strong_rand_bytes(32),
+        Bin5 = crypto:strong_rand_bytes(96),
+        {ok, added} =
+            i2p_netdb_srv:store_ls_5_binary(Key5, Bin5, erlang:system_time(second)),
+        ok = i2p_peer:tunnel_lookup_reply(lookup_for(Key5, RequesterHash), a_hash()),
+        {_Target5, StoreMsg5, _Frag5, Seen5} = await_routed_store(0),
+        {ok, #{key := Key5, store_type := 5, data := Bin5}} =
+            i2p_i2np:decode_db_store(maps:get(body, StoreMsg5)),
+
+        Key7 = crypto:strong_rand_bytes(32),
+        Bin7 = crypto:strong_rand_bytes(96),
+        {ok, added} =
+            i2p_netdb_srv:store_ls_7_binary(Key7, Bin7, erlang:system_time(second)),
+        ok = i2p_peer:tunnel_lookup_reply(lookup_for(Key7, RequesterHash), a_hash()),
+        {_Target7, StoreMsg7, _Frag7, _Seen7} = await_routed_store(Seen5),
+        {ok, #{key := Key7, store_type := 7, data := Bin7}} =
+            i2p_i2np:decode_db_store(maps:get(body, StoreMsg7))
     after
         teardown()
     end.
@@ -153,17 +173,7 @@ reply_with_no_outbound_tunnel_is_dropped_not_raised(_Config) ->
         added = i2p_netdb_srv:store_ls(LS, erlang:system_time(second)),
 
         RequesterHash = crypto:strong_rand_bytes(32),
-        Parsed = #{
-            key => DHash,
-            from => RequesterHash,
-            flags => i2p_i2np:lookup_type_leaseset() bor 16#01,
-            type => leaseset,
-            encrypted => false,
-            delivery => #{tunnel_id => 4242},
-            excluded => [],
-            reply_encryption => <<>>
-        },
-        ok = i2p_peer:tunnel_lookup_reply(Parsed, a_hash()),
+        ok = i2p_peer:tunnel_lookup_reply(lookup_for(DHash, RequesterHash), a_hash()),
         0 = maps:get(
             lookup_replies_dropped_no_tunnel, i2p_counters:snapshot(), not_reported
         )
@@ -438,6 +448,20 @@ dest_hash() ->
     put(dest, D),
     Hash.
 
+%% A decoded DatabaseLookup for a LeaseSet, as a peer would send it: the
+%% requester's hash, a reply tunnel, and no excluded peers.
+lookup_for(Key, RequesterHash) ->
+    #{
+        key => Key,
+        from => RequesterHash,
+        flags => i2p_i2np:lookup_type_leaseset() bor 16#01,
+        type => leaseset,
+        encrypted => false,
+        delivery => #{tunnel_id => 4242},
+        excluded => [],
+        reply_encryption => <<>>
+    }.
+
 lease_for_dest() ->
     D = get(dest),
     NowSec = erlang:system_time(second),
@@ -608,8 +632,10 @@ await_routed_store(Seen, Deadline) ->
     All = lists:sort(ets:tab2list(lookup_frames)),
     Unseen = [{N, H, B} || {N, H, B} <- All, N > Seen],
     case first_store_hit(Unseen) of
-        {ok, Target, StdMsg, Delivery, Consumed} ->
-            {Target, StdMsg, Delivery, Seen + Consumed};
+        {ok, Target, StdMsg, Delivery, N} ->
+            %% Return the hit's own sequence number: the caller passes it back
+            %% to skip every frame already examined, not just the hit.
+            {Target, StdMsg, Delivery, N};
         false ->
             case erlang:monotonic_time(millisecond) >= Deadline of
                 true ->
@@ -622,10 +648,10 @@ await_routed_store(Seen, Deadline) ->
 
 first_store_hit([]) ->
     false;
-first_store_hit([{_N, Target, Body} | Rest]) ->
+first_store_hit([{N, Target, Body} | Rest]) ->
     case store_message(Body) of
         {ok, StdMsg, Delivery} ->
-            {ok, Target, StdMsg, Delivery, 1};
+            {ok, Target, StdMsg, Delivery, N};
         false ->
             first_store_hit(Rest)
     end.

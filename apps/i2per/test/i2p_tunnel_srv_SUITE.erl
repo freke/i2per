@@ -31,6 +31,7 @@
     tg_gateway_injection/1,
     garlic_db_store_router_dispatch/1,
     garlic_db_store_lease_dispatch/1,
+    garlic_db_store_ls7_not_rebroadcast/1,
     garlic_unknown_clove_ignored/1,
     sup_wiring/1,
     fresh_status/1,
@@ -96,6 +97,7 @@ all() ->
         tg_gateway_injection,
         garlic_db_store_router_dispatch,
         garlic_db_store_lease_dispatch,
+        garlic_db_store_ls7_not_rebroadcast,
         garlic_unknown_clove_ignored,
         sup_wiring,
         fresh_status,
@@ -1289,6 +1291,55 @@ garlic_db_store_lease_dispatch(_Config) ->
         stop_tunnel_srv(Pid)
     end.
 
+%% A MetaLeaseSet (type 7) asking to be flooded is stored but never
+%% re-broadcast: its dispatch branch has no replication call. The
+%% EncryptedLeaseSet (type 5) half is the control -- same nonzero reply token,
+%% same floodfill role -- and asserts the replication the type-7 case must not
+%% produce.
+garlic_db_store_ls7_not_rebroadcast(_Config) ->
+    Router = make_router(),
+    Floodfills = [make_floodfill() || _ <- lists:seq(1, 3)],
+    lists:foreach(fun(R) -> store_netdb(maps:get(ri, R)) end, Floodfills),
+    FloodfillHashes = [maps:get(hash, R) || R <- Floodfills],
+    ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    ok = application:set_env(?APP, floodfill, true),
+    {Pid, _Local} = start_tunnel_srv(Router),
+    TestPid = self(),
+    try
+        MockPeer = spawn(fun() -> mock_peer_loop(TestPid) end),
+        true = register(i2p_peer, MockPeer),
+
+        Key5 = crypto:strong_rand_bytes(32),
+        Bin5 = crypto:strong_rand_bytes(64),
+        garlic_to_tunnel(self(), Router, [db_store_clove(5, Key5, 16#01020304, Bin5)]),
+        _ = i2p_tunnel_srv:status(),
+        ?assertEqual({ok, Bin5}, i2p_netdb_srv:find_ls_5(Key5)),
+
+        %% The control: a type-5 store with the same token is replicated.
+        Replicated = collect_replications([]),
+        ?assert(length(Replicated) > 0),
+        lists:foreach(
+            fun({Target, Msg}) ->
+                ?assert(lists:member(Target, FloodfillHashes)),
+                {ok, #{store_type := 5}} = i2p_i2np:decode_db_store(maps:get(body, Msg))
+            end,
+            Replicated
+        ),
+
+        Key7 = crypto:strong_rand_bytes(32),
+        Bin7 = crypto:strong_rand_bytes(64),
+        garlic_to_tunnel(self(), Router, [db_store_clove(7, Key7, 16#01020304, Bin7)]),
+        _ = i2p_tunnel_srv:status(),
+        ?assertEqual({ok, Bin7}, i2p_netdb_srv:find_ls_7(Key7)),
+        %% Same token, same floodfill role, and no replication for type 7.
+        assert_quiet(300),
+        ?assert(is_process_alive(whereis(i2p_tunnel_srv)))
+    after
+        application:unset_env(?APP, floodfill),
+        unregister_peer(),
+        stop_tunnel_srv(Pid)
+    end.
+
 %% An unknown-type clove is ignored: the server keeps serving and no tunnel
 %% state appears.
 garlic_unknown_clove_ignored(_Config) ->
@@ -1497,6 +1548,31 @@ db_router_store_clove() ->
         expiration => erlang:system_time(second) + 300,
         data => StoreBody
     }}.
+
+%% db_store_clove/4 — a local-delivery garlic clove carrying a DatabaseStore
+%% of Type with a nonzero reply token and a reply tunnel, so a floodfill would
+%% replicate it. Data is the raw stored payload.
+db_store_clove(Type, Key, ReplyToken, Data) ->
+    StoreBody =
+        <<Key/binary, Type:8, ReplyToken:32/big, 1:32/big, (crypto:strong_rand_bytes(32))/binary,
+            Data/binary>>,
+    #{
+        delivery => local,
+        type => 1,
+        msg_id => crypto:strong_rand_bytes(4),
+        expiration => erlang:system_time(second) + 300,
+        data => StoreBody
+    }.
+
+%% collect_replications/1 — every `send_when_ready` cast the mock peer relayed
+%% before a quiet window, as `{TargetHash, I2NPMessage}`.
+collect_replications(Acc) ->
+    receive
+        {peer_sent, {send_when_ready, Target, Msg}} ->
+            collect_replications([{Target, Msg} | Acc])
+    after 300 ->
+        lists:reverse(Acc)
+    end.
 
 %% garlic_to_tunnel/3 — deliver a direct-delivery garlic (Noise N, wrapped to
 %% the router's static key) to the tunnel server as if from PeerHash.

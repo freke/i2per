@@ -1020,7 +1020,11 @@ dispatch_one_clove(_ConnPid, PeerHash, #{type := T, data := Data}, State) when
             _ = store_ls5(Key, LsBin),
             case i2p_floodfill:flood_requested(ReplyToken) of
                 true ->
-                    replicate_clove_store(5, Key, LsBin, PeerHash, State);
+                    %% Replication returns `ok`; the clove dispatcher is a state
+                    %% transformer, so the state must be handed back, not the
+                    %% replication outcome.
+                    replicate_clove_store(5, Key, LsBin, PeerHash, State),
+                    State;
                 false ->
                     State
             end;
