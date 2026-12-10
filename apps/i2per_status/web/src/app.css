@@ -1,0 +1,58 @@
+/*
+ * Stylesheet for the i2per status dashboard.
+ *
+ * Everything here is a token, defined once for light and once for dark, so a
+ * component never hardcodes a colour that only works in one of them. The
+ * Previous version was the Vite+Svelte template's stylesheet; it set `code` to
+ * the text colour and a component then overrode only the background, which left
+ * the identity and peer hashes near-white on a near-white chip in dark mode.
+ */
+:root {
+  --bg: #ffffff;
+  --fg: #1f2430;
+  --muted: #5c6470;
+  --border: #d8dbe0;
+  --chip-bg: #f0f1f3;
+  --chip-fg: #1f2430;
+  --head-bg: #f6f7f8;
+  --error: #b00020;
+
+  color-scheme: light dark;
+  font:
+    16px/1.5 system-ui,
+    "Segoe UI",
+    Roboto,
+    sans-serif;
+  color: var(--fg);
+  background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #16171d;
+    --fg: #e6e8ec;
+    --muted: #9aa1ad;
+    --border: #2e303a;
+    --chip-bg: #23252d;
+    --chip-fg: #f0f2f5;
+    --head-bg: #1f2028;
+    --error: #ff6b81;
+  }
+}
+
+body {
+  margin: 0;
+}
+
+code {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 0.9em;
+  color: var(--chip-fg);
+  background: var(--chip-bg);
+  padding: 0.1rem 0.35rem;
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}

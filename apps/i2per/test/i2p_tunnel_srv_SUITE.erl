@@ -26,6 +26,8 @@
     one_hop_inbound_build_activates/1,
     inbound_data_delivery/1,
     rgarlic_reply_activation/1,
+    direct_reply_activation/1,
+    build_cloves_use_local_delivery/1,
     tg_gateway_injection/1,
     garlic_db_store_router_dispatch/1,
     garlic_db_store_lease_dispatch/1,
@@ -33,9 +35,13 @@
     sup_wiring/1,
     fresh_status/1,
     build_timeout_clears_pending/1,
+    inbound_build_timeout_clears_pending/1,
+    build_timeout_records_gateway_and_backoff/1,
     otbrm_roundtrip/1,
     pool_disabled_without_env/1,
     pool_queues_builds_to_target/1,
+    pool_waits_for_reply_path_before_timeout_streak/1,
+    pool_direct_reply_after_timeout_streak/1,
     pick_returns_active_entry/1,
     demand_builds_demanded_inbound_length/1,
     demand_builds_demanded_outbound_length/1,
@@ -59,7 +65,10 @@
     pending_publication_is_announced_once/1,
     publish_retries_on_pool_tick/1,
     publish_without_options_prefers_default_length/1,
-    publish_prefers_demanded_length/1
+    publish_prefers_demanded_length/1,
+    tunnel_test_timeout_marks_tunnel_failed/1,
+    tunnel_test_receipt_erases_outstanding_test/1,
+    tunnel_test_within_timeout_resends_and_records_identity/1
 ]).
 
 -include_lib("eunit/include/eunit.hrl").
@@ -82,6 +91,8 @@ all() ->
         one_hop_inbound_build_activates,
         inbound_data_delivery,
         rgarlic_reply_activation,
+        direct_reply_activation,
+        build_cloves_use_local_delivery,
         tg_gateway_injection,
         garlic_db_store_router_dispatch,
         garlic_db_store_lease_dispatch,
@@ -89,9 +100,13 @@ all() ->
         sup_wiring,
         fresh_status,
         build_timeout_clears_pending,
+        inbound_build_timeout_clears_pending,
+        build_timeout_records_gateway_and_backoff,
         otbrm_roundtrip,
         pool_disabled_without_env,
         pool_queues_builds_to_target,
+        pool_waits_for_reply_path_before_timeout_streak,
+        pool_direct_reply_after_timeout_streak,
         pick_returns_active_entry,
         demand_builds_demanded_inbound_length,
         demand_builds_demanded_outbound_length,
@@ -115,7 +130,10 @@ all() ->
         pending_publication_is_announced_once,
         publish_retries_on_pool_tick,
         publish_without_options_prefers_default_length,
-        publish_prefers_demanded_length
+        publish_prefers_demanded_length,
+        tunnel_test_timeout_marks_tunnel_failed,
+        tunnel_test_receipt_erases_outstanding_test,
+        tunnel_test_within_timeout_resends_and_records_identity
     ].
 
 init_per_testcase(_Case, Config) ->
@@ -516,6 +534,88 @@ tunnel_counters() ->
         Snap
     ).
 
+%%%%%%%%%%%%%%%%%% 0.9.68 tunnel testing: the timeout mark %%%%%%%%%%%%%%%%%%
+
+%% An unanswered tunnel test: the tick retires the tunnel it named and
+%% announces the failure — the `TunnelPool::TestTunnels` model, where an
+%% unanswered test marks the tunnel and the pool erases it.
+tunnel_test_timeout_marks_tunnel_failed(_Config) ->
+    {Pid, _Local} = start_tunnel_srv(make_router()),
+    try
+        ok = inject_outbound_entry(700, entry(700, 2)),
+        ok = inject_inbound_entry(800, entry(800, 3)),
+        TestID = inject_test(700, erlang:system_time(millisecond) - 91_000),
+        #{tunnel_tests := BeforeTests} = sys:get_state(i2p_tunnel_srv),
+        ?assert(maps:is_key(TestID, BeforeTests)),
+        Before = i2p_counters:snapshot(),
+        Events =
+            with_events(
+                fun() ->
+                    i2p_tunnel_srv ! tunnel_test_tick,
+                    %% `status()` from this sender is processed after the tick,
+                    %% so it orders the assertions below against the tick.
+                    _ = i2p_tunnel_srv:status()
+                end
+            ),
+        #{tunnels := Tunnels} = i2p_tunnel_srv:status(),
+        #{tunnel_tests := Tests} = sys:get_state(i2p_tunnel_srv),
+        ?assertNot(maps:is_key(700, Tunnels)),
+        ?assertEqual(#{}, Tests),
+        ?assert(lists:member({tunnel_failed, outbound, timeout}, Events)),
+        After = i2p_counters:snapshot(),
+        ?assertEqual(
+            1,
+            maps:get(tunnel_test_timeouts, After, 0) -
+                maps:get(tunnel_test_timeouts, Before, 0)
+        )
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
+%% A DeliveryStatus receipt that matches an outstanding test erases it — the
+%% receive path of a 0.9.68 test.
+tunnel_test_receipt_erases_outstanding_test(_Config) ->
+    {Pid, _Local} = start_tunnel_srv(make_router()),
+    try
+        TestID = inject_test(700, erlang:system_time(millisecond)),
+        %% The production receipt path — see `m:i2p_tunnel_relay`.
+        gen_server:cast(i2p_tunnel_srv, {tunnel_test_ok, TestID}),
+        #{tunnel_tests := Tests} = sys:get_state(i2p_tunnel_srv),
+        ?assertEqual(#{}, Tests)
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
+%% A test still inside its timeout window: the tick re-sends for its tunnel
+%% and the entry it registers records the tested tunnel's identity — the
+%% record the timeout mark needs to find the tunnel on the expiry path.
+tunnel_test_within_timeout_resends_and_records_identity(_Config) ->
+    {Pid, _Local} = start_tunnel_srv(make_router()),
+    try
+        ok = inject_outbound_entry(700, entry(700, 2)),
+        ok = inject_inbound_entry(800, entry(800, 3)),
+        inject_test(700, erlang:system_time(millisecond) - 1_000),
+        i2p_tunnel_srv ! tunnel_test_tick,
+        _ = i2p_tunnel_srv:status(),
+        #{tunnels := Tunnels} = i2p_tunnel_srv:status(),
+        ?assert(maps:is_key(700, Tunnels)),
+        #{tunnel_tests := Tests} = sys:get_state(i2p_tunnel_srv),
+        ?assert(
+            lists:member(
+                {700, tunnels},
+                [
+                    {
+                        maps:get(tunnel_id, Entry, undefined),
+                        maps:get(tunnel_map, Entry, undefined)
+                    }
+                 || Entry <- maps:values(Tests)
+                ]
+            )
+        )
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
 %%%%%%%%% Endpoint roles are accepted; reply rides the record's path %%%%%%%%%
 
 %% We are the LAST hop (endpoint position) of a 2-hop tunnel whose reply path
@@ -566,7 +666,7 @@ stb_endpoint_role_accepted(_Config) ->
                 maps:get(hash, OtherRouter),
                 EncRecords
             ),
-        Records1 = i2p_tunnel:apply_build_reply(HopInfo0, 0, EncRecords),
+        Records1 = i2p_tunnel:apply_build_reply(HopInfo0, 0, EncRecords, 0),
         Stb = i2p_i2np:short_tunnel_build(Records1),
         MsgID = crypto:strong_rand_bytes(4),
         i2p_tunnel_srv ! {i2np, self(), CreatorHash, Stb#{msg_id := MsgID}},
@@ -981,6 +1081,94 @@ rgarlic_reply_activation(_Config) ->
         stop_tunnel_srv(Pid)
     end.
 
+%% After the direct-reply threshold, an outbound build names our own router
+%% with tunnel ID 0. The OBEP sends the OTBRM straight back, without any
+%% inbound tunnel or RGarlic wrapper, and the build still activates.
+direct_reply_activation(_Config) ->
+    [Local | Hops] = [make_router() || _ <- lists:seq(1, 4)],
+    lists:foreach(fun(R) -> store_netdb(maps:get(ri, R)) end, [Local | Hops]),
+    register_mock_peer(self()),
+    {Pid, _Local} = start_tunnel_srv(Local),
+    try
+        ok = inject_build_backoff(client, backoff_entry(3)),
+        ok = i2p_tunnel_srv:build_outbound(),
+
+        RoutersByHash = maps:from_list([{maps:get(hash, R), R} || R <- Hops]),
+        {OutIbgwHash, GarlicMsg} = await_build_garlic(),
+        {MsgID, Records} = stb_from_garlic(GarlicMsg, maps:get(OutIbgwHash, RoutersByHash)),
+        #{pending := Pending} = i2p_tunnel_srv:status(),
+        #{MsgID := Build} = Pending,
+        ?assertEqual({maps:get(hash, Local), 0}, maps:get(reply_path, Build)),
+        TunnelIds = maps:get(tunnel_ids, Build),
+
+        Stop = fun(Info, _Next) -> maps:get(role, Info) =:= endpoint end,
+        {_Infos, FinalRecords} = forward_stb(RoutersByHash, OutIbgwHash, Records, Stop),
+        OTBRM = i2p_i2np:outbound_tunnel_build_reply(FinalRecords),
+        Msg = #{
+            type => 26,
+            msg_id => MsgID,
+            expiration => erlang:system_time(second) + 60,
+            body => maps:get(body, OTBRM)
+        },
+        i2p_tunnel_srv ! {i2np, self(), crypto:strong_rand_bytes(32), Msg},
+
+        FirstTunID = hd(TunnelIds),
+        ok = await_outbound(FirstTunID),
+        #{pending := Pending1, tunnels := Tunnels} = i2p_tunnel_srv:status(),
+        ?assertEqual(#{}, Pending1),
+        [{FirstTunID, Entry}] = maps:to_list(Tunnels),
+        ?assertEqual(TunnelIds, maps:get(tunnel_ids, Entry)),
+        ?assert(is_process_alive(whereis(i2p_tunnel_srv)))
+    after
+        unregister_peer(),
+        stop_tunnel_srv(Pid)
+    end.
+
+%%%%%%%%% Build clove delivery: LOCAL inside the router-directed envelope %%%%%%%%%
+
+%% The STB is sent to the first hop inside a Noise-N envelope that is already
+%% router-directed, so the clove *inside* it must be LOCAL-delivered. i2pd's
+%% ECIES clove handler (GarlicDestination::HandleECIESx25519GarlicClove)
+%% accepts destination, local and tunnel delivery only: a router-delivered
+%% clove lands in its `default:` branch as `Unexpected delivery type` and is
+%% discarded, so the STB never reaches the build machinery and no reply can
+%% ever return — every live build times out.
+%%
+%% The assertion runs on the decoded wire, not on the clove map as built:
+%% `i2p_garlic:decode_delivery/1` maps flag 0 to `local` and flag 64 to
+%% `{router, _}`. Reverting either direction to `{router, Hash}` therefore
+%% fails this case. Regression for S06CRGS.
+build_cloves_use_local_delivery(_Config) ->
+    [Local | Hops] = [make_router() || _ <- lists:seq(1, 4)],
+    lists:foreach(fun(R) -> store_netdb(maps:get(ri, R)) end, [Local | Hops]),
+    register_mock_peer(self()),
+    {Pid, _Local} = start_tunnel_srv(Local),
+    try
+        RoutersByHash = maps:from_list([{maps:get(hash, R), R} || R <- Hops]),
+
+        %% Inbound build: the clove rides the IBGW's router-directed envelope.
+        ok = i2p_tunnel_srv:build_inbound(),
+        {IbgwHash, InGarlic} = await_build_garlic(),
+        InClove = build_clove_from_garlic(InGarlic, maps:get(IbgwHash, RoutersByHash)),
+        ?assertEqual(local, maps:get(delivery, InClove)),
+        ?assertEqual(25, maps:get(type, InClove)),
+
+        %% Outbound build: with no reply path and a timeout streak at the
+        %% direct-reply threshold (ZA4KMKD's fallback), the OBEP names our own
+        %% router with tunnel ID 0 — and the clove delivery is LOCAL regardless.
+        ok = inject_build_backoff(client, backoff_entry(3)),
+        ok = i2p_tunnel_srv:build_outbound(),
+        {ObgwHash, OutGarlic} = await_build_garlic(),
+        OutClove = build_clove_from_garlic(OutGarlic, maps:get(ObgwHash, RoutersByHash)),
+        ?assertEqual(local, maps:get(delivery, OutClove)),
+        ?assertEqual(25, maps:get(type, OutClove)),
+
+        ?assert(is_process_alive(whereis(i2p_tunnel_srv)))
+    after
+        unregister_peer(),
+        stop_tunnel_srv(Pid)
+    end.
+
 %%%%%%%%% TunnelGateway: transit entry with the inbound-gateway flag %%%%%%%%%
 
 %% TG injection targets our inbound-gateway transit slot: the entry was
@@ -1156,6 +1344,18 @@ stb_from_garlic(GarlicMsg, Router) ->
     {ok, #{records := Records}} = i2p_i2np:decode_short_tunnel_build(maps:get(data, Clove)),
     {maps:get(msg_id, Clove), Records}.
 
+%% build_clove_from_garlic/2 — open a router-directed Noise-N garlic under
+%% the addressed hop's static key and return its single clove as decoded from
+%% the wire, so a test can assert the delivery instruction the recipient's
+%% ECIES handler would actually act on (flag 0 → `local`, flag 64 →
+%% `{router, _}`).
+build_clove_from_garlic(GarlicMsg, Router) ->
+    {ok, #{data := Encrypted}} =
+        i2p_i2np:decode_garlic(maps:get(body, GarlicMsg)),
+    {ok, Blocks} = i2p_garlic:unwrap_router(Encrypted, maps:get(static_priv, Router)),
+    [Clove] = i2p_garlic:extract_cloves(Blocks),
+    Clove.
+
 %% forward_stb/4 — walk a build STB through its hops. Each participant
 %% processes the records under its static key, seals its own reply slot (ret
 %% 0), and hands the list on toward Its next pointer, until Stop(Info, Next)
@@ -1171,7 +1371,7 @@ forward_stb(HopMap, Hash, Records, Stop, RevInfos) ->
         maps:get(hash, Router),
         Records
     ),
-    Records1 = i2p_tunnel:apply_build_reply(Info, 0, Records),
+    Records1 = i2p_tunnel:apply_build_reply(Info, 0, Records, 0),
     Next = maps:get(next_hash, Info),
     case Stop(Info, Next) of
         true ->
@@ -1339,6 +1539,99 @@ build_timeout_clears_pending(_Config) ->
         stop_tunnel_srv(Pid)
     end.
 
+%% Inbound build timeout clears pending_in and is counted as an inbound
+%% timeout, mirroring build_timeout_clears_pending/1. An unreachable router
+%% (Charlie cannot dial us) is the common cause: the ShortTunnelBuild never
+%% comes back, the timer fires, and the build must leave pending_in and show
+%% up as tunnels_failed_inbound_timeout instead of pinning the map forever.
+inbound_build_timeout_clears_pending(_Config) ->
+    Router = make_router(),
+    ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    {Pid, _Local} = start_tunnel_srv(Router),
+    try
+        MsgID = crypto:strong_rand_bytes(4),
+        Build = #{
+            tunnel_ids => [100, 101, 102],
+            router_hashes => [<<1:32/unit:8>>, <<2:32/unit:8>>, <<3:32/unit:8>>],
+            hop_keys =>
+                [
+                    #{
+                        reply_key => crypto:strong_rand_bytes(32),
+                        layer_key => crypto:strong_rand_bytes(32),
+                        iv_key => crypto:strong_rand_bytes(32),
+                        noise_h => crypto:strong_rand_bytes(32)
+                    }
+                 || _ <- lists:seq(1, 3)
+                ],
+            timer_ref => make_ref(),
+            pool => client
+        },
+        ok = inject_pending_inbound_build(MsgID, Build),
+        #{pending_in := Pending1} = i2p_tunnel_srv:status(),
+        ?assert(maps:is_key(MsgID, Pending1)),
+        Before = i2p_counters:snapshot(),
+        i2p_tunnel_srv ! {build_timeout, MsgID},
+        #{pending_in := Pending2} = i2p_tunnel_srv:status(),
+        ?assertNot(maps:is_key(MsgID, Pending2)),
+        After = i2p_counters:snapshot(),
+        ?assertEqual(
+            maps:get(tunnels_failed_inbound_timeout, Before, 0) + 1,
+            maps:get(tunnels_failed_inbound_timeout, After, 0)
+        )
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
+%% Three consecutive inbound timeouts in one pool name the gateway hop and
+%% pause that pool for a growing, bounded number of ticks. The counter still
+%% charges each failure; this is about localising the break and stopping the
+%% tick from re-spending the full build timeout on a path that never replies.
+build_timeout_records_gateway_and_backoff(_Config) ->
+    Router = make_router(),
+    ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    {Pid, _Local} = start_tunnel_srv(Router),
+    try
+        FirstHop = <<7:32/unit:8>>,
+        Build = #{
+            tunnel_ids => [100, 101],
+            router_hashes => [FirstHop, <<8:32/unit:8>>],
+            hop_keys =>
+                [
+                    #{
+                        reply_key => crypto:strong_rand_bytes(32),
+                        layer_key => crypto:strong_rand_bytes(32),
+                        iv_key => crypto:strong_rand_bytes(32),
+                        noise_h => crypto:strong_rand_bytes(32)
+                    }
+                 || _ <- lists:seq(1, 2)
+                ],
+            timer_ref => make_ref(),
+            pool => exploratory
+        },
+        Before = i2p_counters:snapshot(),
+        lists:foreach(
+            fun(N) ->
+                MsgID = crypto:strong_rand_bytes(4),
+                ok = inject_pending_inbound_build(MsgID, Build),
+                i2p_tunnel_srv ! {build_timeout, MsgID},
+                #{build_backoff := Backoffs} = sys:get_state(i2p_tunnel_srv),
+                Entry = maps:get(exploratory, Backoffs),
+                ?assertEqual(N, maps:get(failures, Entry)),
+                ?assertEqual(FirstHop, maps:get(last_hop, Entry)),
+                ExpectedPaused = max(0, N - 2),
+                ?assertEqual(ExpectedPaused, maps:get(paused_ticks, Entry))
+            end,
+            lists:seq(1, 3)
+        ),
+        After = i2p_counters:snapshot(),
+        ?assertEqual(
+            maps:get(tunnels_failed_inbound_timeout, Before, 0) + 3,
+            maps:get(tunnels_failed_inbound_timeout, After, 0)
+        )
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
 %% Full OTBRM round-trip: 4 routers, 3-hop build, sealed records
 %% delivered back — the tunnel activates with correct per-hop layer keys.
 otbrm_roundtrip(_Config) ->
@@ -1379,7 +1672,7 @@ otbrm_roundtrip(_Config) ->
                         maps:get(hash, Router),
                         Records
                     ),
-                    i2p_tunnel:apply_build_reply(Info, 0, Records)
+                    i2p_tunnel:apply_build_reply(Info, 0, Records, 0)
                 end,
                 EncRecords,
                 lists:zip(lists:seq(1, 3), HopRouters)
@@ -1440,14 +1733,74 @@ pool_queues_builds_to_target(_Config) ->
     try
         ok = application:set_env(?APP, tunnel_pool, #{outbound => 1, inbound => 1}),
         seed_netdb(3),
+        Before = reply_peer_requests(),
         i2p_tunnel_srv ! pool_tick,
         #{pending := Pending, pending_in := PendingIn} = i2p_tunnel_srv:status(),
         ?assertEqual(#{}, Pending),
         ?assertEqual(1, maps:size(PendingIn)),
+        %% The inbound build asked for a session with its nearest hop; the
+        %% hop that hands the reply back must be able to reach us. The stored
+        %% router_hashes are farthest-first, so the nearest is the last.
+        [InBuild] = maps:values(PendingIn),
+        ?assertEqual(lists:last(maps:get(router_hashes, InBuild)), maps:get(reply_hop, InBuild)),
+        ?assertEqual(1, reply_peer_requests() - Before),
         i2p_tunnel_srv ! pool_tick,
         #{pending := Pending2, pending_in := PendingIn2} = i2p_tunnel_srv:status(),
         ?assertEqual(#{}, Pending2),
-        ?assertEqual(1, maps:size(PendingIn2))
+        ?assertEqual(1, maps:size(PendingIn2)),
+        ?assertEqual(1, reply_peer_requests() - Before)
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
+%% Before the timeout streak reaches the threshold, a pool with no active
+%% inbound tunnel still builds only the missing reply path: the outbound arm
+%% must not reveal our router hash in a build request just because one build
+%% was slow.
+pool_waits_for_reply_path_before_timeout_streak(_Config) ->
+    Router = make_router(),
+    ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    {Pid, _Local} = start_tunnel_srv(Router),
+    try
+        ok = application:set_env(?APP, tunnel_pool, #{outbound => 1, inbound => 1}),
+        seed_netdb(4),
+        ok = inject_build_backoff(client, backoff_entry(2)),
+        i2p_tunnel_srv ! pool_tick,
+        #{pending := Pending, pending_in := PendingIn} = i2p_tunnel_srv:status(),
+        ?assertEqual(#{}, Pending),
+        ?assertEqual(1, maps:size(PendingIn))
+    after
+        stop_tunnel_srv(Pid)
+    end.
+
+%% Once inbound builds have timed out three times in a row, the outbound arm
+%% must queue an outbound build instead of another inbound fallback. The
+%% direct reply path is exercised end-to-end by rgarlic_reply_activation;
+%% this case pins the starvation fix at the pool seam.
+pool_direct_reply_after_timeout_streak(_Config) ->
+    Router = make_router(),
+    ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    {Pid, Local} = start_tunnel_srv(Router),
+    try
+        ok = application:set_env(?APP, tunnel_pool, #{outbound => 1, inbound => 1}),
+        seed_netdb(4),
+        ok = inject_build_backoff(client, backoff_entry(3)),
+        Before = reply_peer_requests(),
+        i2p_tunnel_srv ! pool_tick,
+        #{pending := Pending, pending_in := PendingIn} = i2p_tunnel_srv:status(),
+        ?assertEqual(1, maps:size(Pending)),
+        ?assertEqual(1, maps:size(PendingIn)),
+        %% Two last-mile requests: the inbound build's nearest hop and the
+        %% OBEP of the outbound build whose reply path is direct.
+        ?assertEqual(2, reply_peer_requests() - Before),
+        [OutBuild] = maps:values(Pending),
+        ?assertEqual(
+            {maps:get(hash, Local), 0},
+            maps:get(reply_path, OutBuild)
+        ),
+        %% The requested session is with the tunnel endpoint (the OBEP), which
+        %% the farthest-first router_hashes list stores last.
+        ?assertEqual(lists:last(maps:get(router_hashes, OutBuild)), maps:get(reply_hop, OutBuild))
     after
         stop_tunnel_srv(Pid)
     end.
@@ -1589,6 +1942,36 @@ inject_pending_build(MsgID, Build) ->
     end),
     ok.
 
+%% inject_pending_inbound_build/2 — insert a pending inbound build record via
+%% sys:replace_state, mirroring inject_pending_build/2 for the pending_in map.
+inject_pending_inbound_build(MsgID, Build) ->
+    sys:replace_state(i2p_tunnel_srv, fun(#{pending_in := PendingIn} = State) ->
+        State#{pending_in := maps:put(MsgID, Build, PendingIn)}
+    end),
+    ok.
+
+%% inject_build_backoff/2 — seed a pool's timeout streak without waiting for
+%% three real 30 s build timeouts. Enough to pin the direct-reply threshold.
+inject_build_backoff(Pool, Entry) ->
+    sys:replace_state(i2p_tunnel_srv, fun(#{build_backoff := Backoffs} = State) ->
+        State#{build_backoff := maps:put(Pool, Entry, Backoffs)}
+    end),
+    ok.
+
+%% reply_peer_requests/0 - cumulative count of last-mile session requests,
+%% read from the counter the build path bumps.
+reply_peer_requests() ->
+    maps:get(tunnel_build_reply_peer_requests, i2p_counters:snapshot(), 0).
+
+%% backoff_entry/1 — a timeout streak with no ticks left paused, so the next
+%% pool tick actually runs its arms.
+backoff_entry(Failures) ->
+    #{
+        failures => Failures,
+        paused_ticks => 0,
+        last_hop => crypto:strong_rand_bytes(32)
+    }.
+
 %% inject_outbound_entry/2 — insert an active outbound tunnel entry.
 inject_outbound_entry(TunID, Entry) ->
     sys:replace_state(i2p_tunnel_srv, fun(#{tunnels := Tunnels} = State) ->
@@ -1602,6 +1985,22 @@ inject_inbound_entry(RecvID, Entry) ->
         State#{inbound := maps:put(RecvID, Entry, Inbound)}
     end),
     ok.
+
+%% inject_test/2 — register an outstanding tunnel-test entry naming `TunID`
+%% and return its message ID. `SentAt` sets the entry's send time, so a case
+%% chooses it past or inside the timeout window.
+inject_test(TunID, SentAt) ->
+    TestID = crypto:strong_rand_bytes(4),
+    sys:replace_state(i2p_tunnel_srv, fun(State) ->
+        State#{
+            tunnel_tests := maps:put(
+                TestID,
+                #{sent_at => SentAt, tunnel_id => TunID, tunnel_map => tunnels},
+                maps:get(tunnel_tests, State, #{})
+            )
+        }
+    end),
+    TestID.
 
 %% entry/2 — build a minimal active tunnel entry with Hops random router
 %% hashes starting at tunnel ID Base.

@@ -76,7 +76,8 @@ i2per_status_state:snapshot().
     ssu2_block_unhandled,
     db_store_not_stored,
     lookup_failed,
-    config_changed
+    config_changed,
+    external_address
 ]).
 
 -define(REACHABILITY_VERDICTS, [reachable, firewalled, unknown]).
@@ -494,6 +495,7 @@ known_view_keys() ->
         sessions,
         ssu2,
         ssu2_preferred,
+        transports,
         tunnels,
         uptime_ms,
         version

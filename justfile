@@ -190,9 +190,11 @@ bench-sched-latency:
     ERL_FLAGS="${SCHED_FLAGS:-}" escript bench/bench_sched_latency.escript $args
 
 # Live-network smoke: boot a throwaway router and emit the network observables
-# (peers / dialed / netdb_router_info_growth / transit_relayed_tunnels) as JSON.
-# Hermetic by default (self-seed, offline); pass --live for a real join from a
-# routable host.
+# (peers / dialed / netdb_router_info_growth / tunnels / transit) as JSON.
+# Hermetic by default (self-seed, offline); pass --live for a real join. A live
+# run binds all interfaces, enables SSU2 and configures a small tunnel pool, and
+# exits non-zero unless peers, NetDb growth and (window >= 120s) built tunnels
+# are all nonzero.
 #
 # **Named `live-smoke`, not `smoke`.** `smoke` reads as "the quick test tier",
 # and this is the opposite: it boots a real router, and with `--live` it joins
@@ -339,6 +341,29 @@ doc:
 # Open Erlang shell with the application started
 shell:
     rebar3 shell
+
+# Run i2per on the live network with the status UI enabled.
+#
+# The shipped `config/sys.config` is opt-in and offline, so this recipe boots a
+# generated copy instead: `scripts/make-run-config.escript` sets the dev
+# profile — `live_network = true`, `seeds = []` + reseed, `ssu2 = prefer_udp`
+# (the NTCP2 TCP listener and the SSU2 UDP listener both bind), `host` and
+# `listen_host = 0.0.0.0`, `ntcp2_published = true`, `upnp = true`, no
+# `published_host` pin, and a tunnel-pool target. Cowboy serves the built
+# Svelte app, so there is no dev server to start; open the address the recipe
+# prints.
+run:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    escript scripts/make-run-config.escript config/sys.config /tmp/i2per-run.config
+    erl -noshell -config /tmp/i2per-run -sname i2per -pa _build/default/lib/*/ebin \
+      -eval 'application:ensure_all_started(i2per), application:ensure_all_started(i2per_status), io:format("~n=== i2per_status backend ===~n  http://~s:~p/~n~n", [inet:ntoa(application:get_env(i2per_status, listen_host, {127, 0, 0, 1})), application:get_env(i2per_status, port, 7662)]), receive after infinity -> ok end.' \
+      > /tmp/i2per-run.log 2>&1 &
+    backend=$!
+    trap 'kill "$backend" 2>/dev/null' EXIT INT TERM
+    echo "i2per starting live (logs: /tmp/i2per-run.log)"
+    echo "status UI: http://127.0.0.1:7662/  (served by Cowboy)"
+    wait "$backend"
 
 # %%%%% clean: derived state, and evidence %%%%%
 #

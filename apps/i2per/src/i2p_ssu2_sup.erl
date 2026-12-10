@@ -52,6 +52,7 @@ disagree with what is alive.
     start_charlie/1,
     session_count/0,
     session_limit/0,
+    listening/0,
     rtt_summary/0,
     update_metrics/5,
     remove_metrics/1,
@@ -102,6 +103,15 @@ bootstrap_tables() ->
             ),
             _ = ets:new(
                 i2p_ssu2_metrics,
+                [named_table, public, set, {read_concurrency, true}]
+            ),
+            %% Nonce -> Alice's introduction key, learned by a Charlie-role
+            %% session from Alice's forwarded RouterInfo. Message 7 must be
+            %% encrypted under the *recipient's* intro key (SSU2 Peer Test
+            %% table); the out-of-session responder has no session state and
+            %% reads this one-shot entry when it answers message 6.
+            _ = ets:new(
+                i2p_ssu2_peertest_intros,
                 [named_table, public, set, {read_concurrency, true}]
             ),
             ok;
@@ -292,6 +302,33 @@ session_limit() ->
         {ok, Value} when is_integer(Value), Value >= 0 -> Value;
         _ -> ?DEFAULT_MAX_SESSIONS
     end.
+
+-doc """
+Whether a child of this supervisor has a UDP listener bound.
+
+Output: `true` when a live listener child sits under this supervisor. The
+supervisor stays up when SSU2 is disabled so the session registry ETS tables
+exist -- and `f:start_link/0` starts it with no listener at all -- so a running
+supervisor is not the same fact as a bound socket. `f:i2p_status_data:view/0`
+needs both.
+""".
+-spec listening() -> boolean().
+listening() ->
+    case whereis(?MODULE) of
+        undefined ->
+            false;
+        Sup ->
+            lists:any(
+                fun
+                    ({Id, Pid, _Type, _Modules}) -> is_pid(Pid) andalso is_listener(Id);
+                    (_) -> false
+                end,
+                supervisor:which_children(Sup)
+            )
+    end.
+
+is_listener({ssu2_listener, _Port, _Unique}) -> true;
+is_listener(_Other) -> false.
 
 %% `count` and `limit` are read per admission, not captured at boot, so an
 %% operator who changes `max_ssu2_sessions` changes it for the next handshake --

@@ -52,7 +52,11 @@ costs one responder.
 
 Only the introduction key, which is public. It holds no peer state, so a hostile
 probe has nothing to corrupt between calls: the reply is a function of the probe
-alone.
+alone. The one exception is a one-shot nonce → intro-key hand-off from the
+Charlie-side session: message 7 must be encrypted under Alice's intro key, which
+we learn from her forwarded RouterInfo. The entry is consumed on reply, so a
+probe that arrives without the preceding in-session exchange still gets an
+answer, just one the tested peer cannot open.
 """.
 
 -behaviour(gen_server).
@@ -165,7 +169,7 @@ handle_answer(Listener, Datagram, Endpoint, Key) ->
 handle_blocks(Listener, Endpoint, Key, Blocks) ->
     case lists:keyfind(peertest, 1, Blocks) of
         {peertest, 6, _Code, _Flags, _Hash, _Ver, Nonce, Ts, Port, Ip, _Sig} ->
-            reply(Listener, {reply_packet(Key, Nonce, Ts, Port, Ip), Endpoint}),
+            reply(Listener, {reply_packet(Key, Nonce, Ts, Port, Ip, Endpoint), Endpoint}),
             ok;
         _Other ->
             ok
@@ -174,14 +178,40 @@ handle_blocks(Listener, Endpoint, Key, Blocks) ->
 %% Message 7, echoing Alice's nonce, timestamp and asserted endpoint back with no
 %% hash and no signature: both are optional out-of-session. The connection IDs are
 %% the nonce pair, which is how Alice recognises the reply as coming from us.
-reply_packet(Key, Nonce, Ts, Port, Ip) ->
+%%
+%% The Address block (type 13) is the outside view Alice cannot obtain herself: it
+%% carries the IP and port this router saw message 6 arrive from, i.e. Alice's
+%% externally mapped SSU2 endpoint. Alice adopts it as her published address when
+%% she has neither UPnP nor a pinned `published_host` (#7ZVJ155), so omitting it
+%% here would leave a NATed i2per unable to learn its address from a test it
+%% itself completed.
+reply_packet(Key, Nonce, Ts, Port, Ip, Endpoint) ->
+    Bik = peertest_intro_key(Nonce, Key),
     Reply = i2p_peertest:block(7, 0, 0, <<>>, 2, Nonce, Ts, Port, Ip, <<>>),
+    Address = {address, element(2, Endpoint), i2p_ssu2_conn:ip_bin(element(1, Endpoint))},
     {ok, Packet} =
         i2p_ssu2:encode_peertest(
-            Key,
+            Bik,
             0,
             i2p_peertest:dst_conn_id(Nonce),
             i2p_peertest:src_conn_id(Nonce),
-            [Reply]
+            [Reply, Address]
         ),
     Packet.
+
+%% Message 7 travels Charlie -> Alice, so its header and payload are opened with
+%% Alice's introduction key (SSU2 Peer Test message table). The Charlie-side
+%% session cached that key when Bob relayed Alice's RouterInfo ahead of message
+%% 2 and indexed it by the test nonce; message 6 echoes the same nonce. The
+%% fallback is this router's own key, which is what a standalone probe (one with
+%% no preceding in-session exchange) is encrypted under.
+peertest_intro_key(Nonce, Fallback) ->
+    Key =
+        case ets:lookup(i2p_ssu2_peertest_intros, Nonce) of
+            [{Nonce, Intro}] ->
+                _ = ets:delete(i2p_ssu2_peertest_intros, Nonce),
+                Intro;
+            [] ->
+                Fallback
+        end,
+    Key.

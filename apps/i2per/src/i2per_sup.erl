@@ -441,13 +441,27 @@ ntcp2_sup_children(_LocalSeeds) ->
 ssu2_sup_children(_LocalSeeds = {ok, Local, _Seeds, listen}) ->
     case i2p_identity:ssu2_available() of
         true ->
-            {ok, #{host := Host, port := Port}} =
-                i2p_router_info:ssu2_address_options(maps:get(ri, Local)),
+            Port =
+                case i2p_router_info:ssu2_address_options(maps:get(ri, Local)) of
+                    {ok, #{port := P}} when is_integer(P), P >= 1, P =< 65535 -> P;
+                    _ -> i2p_identity:ssu2_port(maps:get(port, Local, 0))
+                end,
+            %% Bind the UDP listener on `listen_host` (defaulting to all
+            %% interfaces) rather than on the published address, so a router
+            %% that publishes a loopback or NATed address can still receive on
+            %% every interface. The published address in the RouterInfo is
+            %% unchanged. (#JNJ3AB6)
+            BindHost =
+                case application:get_env(i2per, listen_host) of
+                    {ok, BH} when is_binary(BH) -> BH;
+                    {ok, BH} when is_list(BH) -> list_to_binary(BH);
+                    _ -> <<"0.0.0.0">>
+                end,
             [
                 #{
                     id => i2p_ssu2_sup,
                     start =>
-                        {i2p_ssu2_sup, start_link, [Host, Port, ssu2_local(Local), i2p_peer]},
+                        {i2p_ssu2_sup, start_link, [BindHost, Port, ssu2_local(Local), i2p_peer]},
                     restart => permanent,
                     shutdown => infinity,
                     type => supervisor,
@@ -593,10 +607,9 @@ file_decls() ->
 
 reseed_children() ->
     %% Live reseeding is opt-in. A normal local boot leaves it disabled unless
-    %% `live_network = true` or `reseed.enabled = true` is selected. The NetDb
-    %% threshold guard lives in the worker (`m:i2p_reseed_srv`), which checks
-    %% `i2p_netdb_srv:count()` at run time after all children are up — it
-    %% never re-reseeds a populated NetDb.
+    %% `live_network = true` or `reseed.enabled = true` is selected. The worker
+    %% runs a fresh pass at every boot (`m:i2p_reseed_srv`); the populated-NetDb
+    %% skip is gone (#BPAWEWC).
     case reseed_enabled() of
         true -> [reseed_child_spec(default_reseed_opts())];
         false -> []
@@ -832,6 +845,15 @@ resolve_local_from_disk() ->
             Host = application:get_env(i2per, host, <<"127.0.0.1">>),
             Port = application:get_env(i2per, port, 9150),
             {ok, Host1} = validate_host(Host),
+            %% Validate a separately configured published host, if any, so a
+            %% NATed profile fails loudly on a bad value (#JNJ3AB6).
+            _ =
+                case application:get_env(i2per, published_host) of
+                    {ok, PH} when is_binary(PH) ->
+                        {ok, _} = validate_host(PH);
+                    _ ->
+                        ok
+                end,
             Local = i2p_identity:build_local(Id, Host1, Port, maps:get(sign_seed, Id)),
             {ok, Local, Seeds, listen};
         _ ->

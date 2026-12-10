@@ -135,6 +135,30 @@ every parameter is named and bounded.
 %% router's own byte count is what keeps the two figures from drifting apart.
 -define(TRANSIT_FRAME_BYTES, 1028).
 
+%% Dialyzer's success typing for `m:i2p_tunnel:process_short_tunnel_build/4`
+%% is `error` only, so the walk it drives and every function downstream of a
+%% successful match on it are reported unreachable or spec-violating. The soak
+%% completes build rounds at runtime, and the same chain composed in another
+%% module infers a possible success; this is an inference false positive, not
+%% dead code. Suppressed per function so an unrelated dead function still
+%% reports.
+-dialyzer(
+    {nowarn_function, [
+        unit/3,
+        inbound/1,
+        outbound/2,
+        drive_inbound/3,
+        drive_outbound/4,
+        stop_at_us/5,
+        finish_outbound/6,
+        relay_through_inbound/2,
+        tunnel_data/1,
+        wire_layers/3,
+        walk/4,
+        walk/6
+    ]}
+).
+
 %% %%%%% %%% %%% Types %%%%% %%%
 
 -doc """
@@ -393,6 +417,7 @@ boot(Opts) ->
     ok = application:set_env(i2per, data_dir, Dir),
     ok = application:set_env(i2per, allow_private_host, true),
     ok = application:set_env(i2per, live_network, maps:get(live, Opts, false)),
+    ok = application:set_env(i2per, transit_max_tunnels, 100000),
     {ok, _} = application:ensure_all_started(i2per),
     ok = check_phase_floor(Opts),
     Local = i2p_identity:build_local(
@@ -912,7 +937,7 @@ walk(Hash, Records, Fabric, Stop, Seen, Depth) ->
                     maps:get(hash, Hop),
                     Records
                 ),
-                Sealed = i2p_tunnel:apply_build_reply(Info, 0, Records),
+                Sealed = i2p_tunnel:apply_build_reply(Info, 0, Records, 0),
                 Next = maps:get(next_hash, Info),
                 case Stop(Info, Next) orelse Next =:= our_hash(Fabric) of
                     true -> {ok, lists:reverse([Info | Seen]), Sealed};
@@ -1005,6 +1030,8 @@ push_transit_frame(_Fabric) ->
             Body =
                 <<RecvID:32/big, (crypto:strong_rand_bytes(16))/binary,
                     (crypto:strong_rand_bytes(1008))/binary>>,
+            Before = maps:get(transit_bytes_in, i2p_counters:snapshot(), 0),
+            Target = Before + byte_size(Body),
             i2p_tunnel_srv !
                 {i2np, self(), crypto:strong_rand_bytes(32), #{
                     type => 18,
@@ -1012,7 +1039,21 @@ push_transit_frame(_Fabric) ->
                     expiration => erlang:system_time(second) + 60,
                     body => Body
                 }},
+            await_counter(transit_bytes_in, Target, ?BUILD_WAIT_MS),
             ok
+    end.
+
+-spec await_counter(atom(), non_neg_integer(), non_neg_integer()) -> ok.
+await_counter(Key, Target, Budget) ->
+    Current = maps:get(Key, i2p_counters:snapshot(), 0),
+    case Current >= Target of
+        true ->
+            ok;
+        false when Budget =< 0 ->
+            ok;
+        false ->
+            timer:sleep(?POOL_POLL_MS),
+            await_counter(Key, Target, Budget - ?POOL_POLL_MS)
     end.
 
 %% %%%%% %%% %%% The readings %%%%% %%%

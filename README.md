@@ -107,6 +107,51 @@ This is an offline, in-memory application boot. It does not set `data_dir` or
 `seeds`, so the persistent peer and tunnel services are not started. Use the
 packaged release section below when you need a full router process.
 
+## Running a persistent router in the shell
+
+`just shell` boots `i2per` offline. To turn that same shell into a running
+router with a persistent identity, a SAM v3 bridge and the tunnel manager,
+stop the offline app and restart it in persistent mode. Run this at the Erlang
+prompt:
+
+```erlang
+application:stop(i2per).
+application:set_env(i2per, data_dir, "./data").
+application:set_env(i2per, seeds, []).
+application:set_env(i2per, host, <<"127.0.0.1">>).
+application:set_env(i2per, port, 9150).
+application:set_env(i2per, allow_private_host, true).
+application:set_env(i2per, live_network, false).
+application:set_env(i2per, sam_port, 7656).
+application:ensure_all_started(i2per).
+```
+
+The `started as:` line then reports `listen=127.0.0.1:9150 sam_port=7656`
+and the identity is written under `./data`. Subsequent boots reuse it. To join
+the live network later, set `live_network = true`, configure reseed (see the
+Configuration section), and restart.
+
+The same settings can be put in an `i2per.conf` in the working directory
+instead of typed at the prompt; `i2per_app` applies it on boot and a malformed
+file aborts startup rather than being ignored.
+
+## Connecting clients
+
+The router exposes a SAM v3 bridge on TCP `127.0.0.1:7656` whenever it boots
+in persistent mode (above). That port is the single entry point for
+non-Erlang clients: point a SAM client, or the bundled companion apps, at it.
+
+Quick check that the bridge is listening:
+
+```sh
+nc -vz 127.0.0.1 7656
+```
+
+SAM session limits and the port come from `i2per.conf` / app env:
+`sam_port` (default 7656), `max_sam_sessions` (default 32). A SAM
+`STREAM CREATE`/`CONNECT` opens one session per concurrent client flow, so
+the bridge's capacity is the router's ceiling for external clients.
+
 ## Build and verify
 
 From the repository root — where the pinned environment is already on `PATH`:
@@ -271,6 +316,18 @@ reboot to undo, but the availability half still does, so it is worth deciding
 deliberately. The configuration value read at boot is rejected if it is not one
 of the three, rather than falling back to the default.
 
+**The published `host` must be an address the socket can source.** The SSU2
+listener binds the host this router publishes in its RouterInfo, and the kernel
+will not let a socket bound to `127.0.0.1` send to a non-loopback peer — it
+refuses with `einval` before the datagram reaches the wire. A live router
+configured that way records `ssu2_listener_unroutable` at boot, each refused
+send is counted in `ssu2_send_errors` and named by `ssu2_send_failed`, and an
+outbound SSU2 dial to a non-loopback peer falls back to NTCP2 at once with an
+`ssu2_dial_parked` reason of `{local_address_unroutable, Host}` rather than
+retrying into the wall for the whole handshake budget. Loopback-to-loopback
+dials remain allowed, since that is a local test bed rather than a misconfigured
+router.
+
 The deprecated boolean `ssu2_enabled` is still read when `ssu2` is unset, and
 means what it always meant: `true` is `prefer_udp`, `false` is `no_udp`. Setting
 both is not a contradiction the router resolves by guessing — `ssu2` wins.
@@ -371,6 +428,21 @@ application:set_env(i2per_status, port, 7662).
 application:ensure_all_started(i2per_status).
 ```
 
+On the router's own node (the common developer case, where distribution may be
+off) the `router_node` defaults to `node()`, so the whole start is:
+
+```erlang
+application:set_env(i2per_status, port, 7662).
+application:set_env(i2per_status, listen_host, {127, 0, 0, 1}).
+application:ensure_all_started(i2per_status).
+```
+
+Then open `http://127.0.0.1:7662/`. Stop it with
+`application:stop(i2per_status)`. Because it is a Tier 1 (location-transparent)
+application, the same calls work on a remote node wired to the router over
+Erlang distribution — set `router_node` to the router's node name and run the
+status app there instead.
+
 It serves `GET /` and `GET /status.json`. It uses the router event bus for
 realtime updates and polls the router when the event connection is unavailable.
 The listener defaults to loopback; set `listen_host` explicitly before exposing
@@ -384,6 +456,45 @@ it beyond the local machine.
 | `port` | `7662` | the HTTP listen port |
 | `listen_host` | loopback | the HTTP listen address; set it before exposing the page beyond this machine |
 | `poll_ms` | `5000` | how often the router is polled when the event connection is unavailable. It is the window the derived rates and ratios are differenced over, so it sets their resolution. Shorten it for hermetic tests or a denser soak series. |
+
+## Sub-agents (proxy, TUN)
+
+The companion applications are Tier 1 (location-transparent) OTP applications:
+they are not started by the router and are started and stopped independently,
+on the router's node or any connected node. Start them from the same shell after
+the router (and, for the proxy, after its SAM bridge is up).
+
+HTTP/SOCKS proxy (`i2per_proxy`), which reaches the router over SAM on TCP:
+
+```erlang
+application:set_env(i2per_proxy, sam_host, <<"127.0.0.1">>).
+application:set_env(i2per_proxy, sam_port, 7656).
+application:set_env(i2per_proxy, http_port, 4444).
+application:set_env(i2per_proxy, socks_port, 4447).
+application:set_env(i2per_proxy, listen_host, <<"127.0.0.1">>).
+application:ensure_all_started(i2per_proxy).
+```
+
+It then serves an HTTP proxy on `127.0.0.1:4444` and a SOCKS5 proxy on
+`127.0.0.1:4447`:
+
+```sh
+curl -x http://127.0.0.1:4444 http://example.i2p/
+```
+
+Configuration keys (`i2per_proxy` app env): `listen_host`, `socks_port`,
+`http_port`, `sam_host`, `sam_port`, `router_node` (for Erlang-call mode),
+`relay_idle_timeout_ms`, `max_http_response_bytes`. They are read at start; to
+apply a change, set the env and restart the application
+(`application:stop(i2per_proxy)`, `application:start(i2per_proxy)`).
+
+TUN companion (`i2per_tun`) follows the same shape — set its app env and
+`application:ensure_all_started(i2per_tun)`; see `apps/i2per_tun/README.md`
+for its keys. The status application above is the natural place an operator
+looks first; from that same node any of these can be started, stopped and
+reconfigured with the same `application:set_env/3` + `ensure_all_started/1`
+calls, which is what makes them "sub-agents" rather than fixed parts of the
+router.
 
 ## Interoperability and live checks
 
@@ -417,7 +528,10 @@ I2PD_BIN=/path/to/i2pd scripts/interop_i2pd.sh
 This starts a local i2pd, runs the NTCP2 and SSU2 interoperability cases, and
 removes the temporary instances. It contacts an external service and is never
 part of the normal gate. `just live-smoke` is an offline self-check. Use
-`just live-smoke --live` only when joining the real I2P network is intended.
+`just live-smoke flags="--live"` only when joining the real I2P network is
+intended: it binds the router's listeners, enables SSU2, configures a small
+tunnel pool, and fails when no tunnel was built in a window of two minutes or
+more.
 
 ## Release limitations
 

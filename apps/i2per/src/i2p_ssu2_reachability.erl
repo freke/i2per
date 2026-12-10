@@ -7,10 +7,9 @@ Two layers, answering two different questions:
 
 **The coarse verdict** (`f:status/0,1`: `firewalled | reachable | unknown`) is
 the hysteresis-smoothed operational decision that drives the published address
-form and the reachability caps. It is `firewalled` when the host is
-private/loopback (`m:i2p_identity:allow_private_host/0`) — such a router
-provably cannot be dialed inbound — and `unknown` otherwise until a test moves
-it. One firewalled demotion demotes it; `peertest_promote_after` consecutive
+form and the reachability caps. It starts `unknown` until a peer test moves it: `allow_private_host` now means
+only "bind to a private address", and a firewalled demotion takes one concluded
+`introducer_only`/`unreachable` test. `peertest_promote_after` consecutive
 `reachable` conclusions promote it. The asymmetry follows from which mistake
 costs more: wrongly believing we are firewalled means we publish introducers
 and peers relay through us — degraded but working; wrongly believing we are
@@ -25,7 +24,11 @@ verdict smooths.
 
 Both are fed by `{peertest_result, AddrType, {Rung, Reason}}` events on the
 `m:i2p_events` bus — one per concluded test — and the rung also by the
-driver's `f:test_started/1` announcement when a test goes in flight. The
+driver's `f:test_started/1` announcement when a test goes in flight. External
+address observations from ordinary SSU2 sessions arrive as
+`observed_external_address` events and are forwarded to the peer manager only
+after two distinct peers have reported the same endpoint inside a bounded
+window (#CEAGAC5). The
 driver (the peer manager) initiates tests on every newly established SSU2
 session plus a periodic re-test, drawing a fresh Bob each round, and never
 while `allow_private_host` is set — the operator's assertion is the
@@ -50,11 +53,25 @@ family is decided, otherwise `reachable`.
 -behaviour(gen_server).
 
 %% API
--export([start_link/0, status/0, status/1, detail/0, test_started/1]).
+-export([
+    start_link/0,
+    status/0,
+    status/1,
+    detail/0,
+    test_started/1,
+    consider_external_observation/4
+]).
 %% gen_server
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 -define(FAMILIES, [ipv4, ipv6]).
+%% Ordinary-session Address blocks are hints, not reachability results. A
+%% published endpoint must be corroborated by two different peers inside this
+%% window, and the endpoint may move at most once per publish interval. Both
+%% are policy bounds, not wire-format values; i2pd is more trusting here.
+-define(EXTERNAL_OBSERVATION_WINDOW_MS, 300000).
+-define(EXTERNAL_OBSERVATION_MAX_SOURCES, 16).
+-define(EXTERNAL_PUBLISH_INTERVAL_MS, 60000).
 
 -doc "Start the reachability manager, registered locally as `?MODULE`.".
 -spec start_link() -> {ok, pid()} | {error, term()}.
@@ -105,6 +122,40 @@ test_started(AddrType) when AddrType =:= ipv4; AddrType =:= ipv6 ->
         _Pid -> gen_server:cast(?MODULE, {test_started, AddrType})
     end.
 
+-doc """
+Fold one ordinary-session endpoint observation into the manager state.
+
+Input: `{IpBytes, Port}` from an Address block, the observing peer's source
+(hash, or the session pid when no hash is known), a monotonic timestamp in
+milliseconds, and the manager state. Output: the updated state. The peer
+manager is asked to publish only when two distinct sources reported the same
+endpoint inside the observation window and the publish interval has elapsed.
+Only the host is forwarded: an established session's view of our source port is
+not the port the listener binds, so it must not replace the published SSU2 port
+(#XMTWNYY). The peer-test message-7 path remains the one that can move the port.
+Exported so the debounce arithmetic is testable without booting a router; the
+call to `m:i2p_peer` is the same best-effort forward the event handler uses.
+""".
+-spec consider_external_observation(
+    {binary(), 1024..65535}, binary() | pid(), integer(), map()
+) -> map().
+consider_external_observation(Endpoint, Source, Now, State) ->
+    Observations0 = prune_external_observations(Now, maps:get(external_observations, State, #{})),
+    Observations1 = add_external_source(Endpoint, Source, Now, Observations0),
+    Published = maps:get(external_published, State, undefined),
+    Sources = maps:get(Endpoint, Observations1),
+    case map_size(Sources) >= 2 andalso publish_allowed(Endpoint, Published, Now) of
+        true ->
+            {Ip, _Port} = Endpoint,
+            forward_external_address(Ip, undefined),
+            State#{
+                external_observations := Observations1,
+                external_published := #{endpoint => Endpoint, at => Now}
+            };
+        false ->
+            State#{external_observations := Observations1}
+    end.
+
 init([]) ->
     %% Subscribe to the bus so peer-test results keep the decision fresh.
     %% Through the published entry point (#WGV1SZ7), which is bounded: a bus
@@ -114,7 +165,12 @@ init([]) ->
     %% still answers, it just stops tracking new peer tests, and the alternative
     %% is a router that does not boot at all.
     _ = i2p_events:subscribe(self()),
-    State0 = #{families => boot_families(), emitted => undefined},
+    State0 = #{
+        families => boot_families(),
+        emitted => undefined,
+        external_observations => #{},
+        external_published => undefined
+    },
     %% The private-host boot emits its firewalled coarse now instead of waiting
     %% for the first peer test; a non-private boot is undecided, and an
     %% undecided decision is not an event (the shipped rule: `undefined` never
@@ -136,7 +192,14 @@ handle_cast(_Other, State) ->
     {noreply, State}.
 
 handle_info({event, {peertest_result, AddrType, {Rung, Reason}}}, State) ->
+    logger:info("SSU2 peer test ~p: rung=~p reason=~p", [AddrType, Rung, Reason]),
     {noreply, fold_result(AddrType, Rung, Reason, State)};
+handle_info({event, {external_address, _AddrType, {Ip, Port}}}, State) ->
+    forward_external_address(Ip, Port),
+    {noreply, State};
+handle_info({event, {observed_external_address, _AddrType, Endpoint, Source}}, State) ->
+    {noreply,
+        consider_external_observation(Endpoint, Source, erlang:monotonic_time(millisecond), State)};
 handle_info(_Other, State) ->
     {noreply, State}.
 
@@ -154,20 +217,16 @@ terminate(_Reason, _State) ->
 %% asserted inbound is impossible, so no test ran, and that is the honest
 %% answer for the shipped profile. A non-private boot runs tests, so its
 %% reason is undefined until the first conclusion names one.
+%% `allow_private_host` no longer short-circuits the reachability decision:
+%% it means "bind to a private address", not "inbound is impossible". Peer
+%% tests run and the measured verdict (not the operator's assertion) decides
+%% firewalled vs reachable, so a NATed router with a public published address
+%% is no longer pinned to `own_config` (#JNJ3AB6).
 boot_families() ->
-    Private = i2p_identity:allow_private_host(),
     maps:from_keys(?FAMILIES, #{
-        coarse =>
-            case Private of
-                true -> firewalled;
-                false -> undefined
-            end,
+        coarse => undefined,
         rung => unknown,
-        reason =>
-            case Private of
-                true -> own_config;
-                false -> undefined
-            end,
+        reason => undefined,
         consecutive => 0,
         in_flight => 0
     }).
@@ -306,6 +365,61 @@ drive_peer(none) ->
 drive_peer({swap, Introducers}) ->
     i2p_peer:advertise_introducers(Introducers),
     ok.
+
+%% A reachable peer test reported Charlie's view of our endpoint. The peer
+%% manager owns the published RouterInfo, so hand it the observation rather
+%% than rebuilding anything here. Best-effort by the same rule as every
+%% announce: a boot with no peer manager has no RouterInfo to move.
+forward_external_address(Ip, Port) ->
+    case whereis(i2p_peer) of
+        undefined -> ok;
+        _Peer -> i2p_peer:apply_external_address(Ip, Port)
+    end.
+
+%% Drop sources that have gone quiet. A source older than the window is no
+%% longer evidence that the endpoint is current, so a stale witness cannot be
+%% combined with a fresh one to move the published address.
+prune_external_observations(Now, Observations) ->
+    maps:fold(
+        fun(Endpoint, Sources, Acc) ->
+            Fresh = maps:filter(
+                fun(_Source, At) -> Now - At =< ?EXTERNAL_OBSERVATION_WINDOW_MS end,
+                Sources
+            ),
+            case map_size(Fresh) of
+                0 -> Acc;
+                _ -> Acc#{Endpoint => Fresh}
+            end
+        end,
+        #{},
+        Observations
+    ).
+
+%% Keep the newest bounded set of witnesses per endpoint. A router can have
+%% hundreds of sessions; the corroboration rule needs two, and an unbounded map
+%% would be a memory leak driven by hostile peers rather than by local policy.
+add_external_source(Endpoint, Source, Now, Observations) ->
+    Sources0 = maps:get(Endpoint, Observations, #{}),
+    Sources1 = Sources0#{Source => Now},
+    Sources2 =
+        case map_size(Sources1) > ?EXTERNAL_OBSERVATION_MAX_SOURCES of
+            true ->
+                Newest = lists:sublist(
+                    lists:reverse(lists:keysort(2, maps:to_list(Sources1))),
+                    ?EXTERNAL_OBSERVATION_MAX_SOURCES
+                ),
+                maps:from_list(Newest);
+            false ->
+                Sources1
+        end,
+    Observations#{Endpoint => Sources2}.
+
+publish_allowed(_Endpoint, undefined, _Now) ->
+    true;
+publish_allowed(Endpoint, #{endpoint := Endpoint}, _Now) ->
+    false;
+publish_allowed(_Endpoint, #{at := At}, Now) ->
+    Now - At >= ?EXTERNAL_PUBLISH_INTERVAL_MS.
 
 %% ----------------------------------------------------------------------
 %% Publishing

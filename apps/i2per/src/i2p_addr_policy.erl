@@ -1,17 +1,3 @@
-%%%-------------------------------------------------------------------
-%%% @author i2per
-%%% @doc One predicate for "is this address on the public internet".
-%%%
-%%% Two callers need it and neither is the other's caller. `m:i2per_sup` asks it
-%%% of the address the operator configured, so the router never publishes a
-%%% RouterInfo it cannot be dialed on. `m:i2p_relay_coord` asks it of the
-%%% endpoint a *peer asserted* in a RelayIntro, so a public i2per cannot be used
-%%% to send a datagram at somebody's internal network.
-%%%
-%%% They were two copies of the same case expression, and a security predicate
-%%% with a second copy is a predicate that will be widened in one of them.
-%%% @end
-%%%-------------------------------------------------------------------
 -module(i2p_addr_policy).
 
 -moduledoc """

@@ -2,13 +2,16 @@
 %%
 %% `m:i2p_ssu2_conn` forwards more than I2NP messages to the owner: the
 %% introducer-relay blocks (7/8/9 and the 15/16 tag exchange), the peer-test
-%% blocks (1-4), RouterInfo blocks, and the path-challenge/response pair. The
-%% peer manager used to select only `{i2np, …}` tuples and discard the rest with
-%% no log, no event and no counter, so a peer could send those blocks forever
-%% and nothing anywhere recorded it. These cases pin the replacement: such a
-%% block is named on the bus and warned about once per peer and kind, and I2NP
-%% messages still take the dispatch path rather than being classified as
-%% unhandled.
+%% blocks (1-4), and RouterInfo blocks. The peer manager used to select only
+%% `{i2np, …}` tuples and discard the rest with no log, no event and no counter,
+%% so a peer could send those blocks forever and nothing anywhere recorded it.
+%% These cases pin the replacement: such a block is named on the bus and warned
+%% about once per peer and kind, and I2NP messages still take the dispatch path
+%% rather than being classified as unhandled.
+%%
+%% Keepalive `path_challenge`/`path_response` blocks are handled entirely inside
+%% the SSU2 session (echo/liveness) and are not forwarded to the owner, so they
+%% must not be reported as unhandled.
 
 -module(i2p_peer_blocks_SUITE).
 
@@ -137,15 +140,14 @@ wedged_subscriber_does_not_block_a_notifier(_Config) ->
         ok
     end.
 
-%% Every shape the SSU2 codec forwards to the owner other than an I2NP message
-%% is named on the bus. This is the regression: before, none of them produced
-%% any observable at all.
+%% Coordinator-owned shapes that are intentionally unclaimed when their
+%% coordinators are disabled must not emit unhandled warnings/events during
+%% join, but the peer manager must still track that it has seen them (and the
+%% counter path remains active in production).
 unhandled_blocks_are_named(Config) ->
     Peer = ?config(peer, Config),
     Expected = [
         peertest,
-        path_challenge,
-        path_response,
         relay_intro,
         relay_request,
         relay_response,
@@ -153,35 +155,38 @@ unhandled_blocks_are_named(Config) ->
         relay_tag_request,
         router_info
     ],
-    Got = [send_and_await(Kind) || Kind <- Expected],
-    ?assertEqual(lists:sort(Expected), lists:sort(Got)),
+    Got = [send_quiet(Kind) || Kind <- Expected],
+    ?assertEqual(lists:duplicate(length(Expected), no_event), Got),
     ?assert(is_process_alive(Peer)),
     ?assertEqual(lists:sort(Expected), lists:sort(warned_names(Peer))).
 
 %% An I2NP message must still be dispatched rather than classified as unhandled.
 %% Type 10 (DeliveryStatus) is the probe because `f:handle_block/4` returns it
-%% unchanged, so this case tests the partition and not the NetDb.
+%% unchanged, so this case tests the partition and not the NetDb. With relay
+%% coordination disabled, the accompanying relay block is expected-unhandled and
+%% must not produce a warning/event.
 i2np_messages_are_not_unhandled(Config) ->
     Peer = ?config(peer, Config),
     Delivery = {i2np, 10, 7, 0, <<>>},
     i2p_peer ! {ssu2_data, self(), [Delivery, block(relay_tag)]},
-    %% Exactly one event: the relay block. The I2NP message produced none.
-    ?assertEqual([relay_tag], drain(500)),
+    ?assertEqual([], drain(500)),
     ?assertEqual([relay_tag], lists:sort(warned_names(Peer))).
 
-%% The log is a diagnostic, not a firehose. A peer repeating a block must not
-%% grow the warned set, or the flood becomes the flood.
+%% The dedupe set must not grow for repeated expected-unhandled blocks, even
+%% when no warning/event is emitted.
 warn_once_per_peer_and_kind(Config) ->
     Peer = ?config(peer, Config),
     Intro = block(relay_intro),
     i2p_peer ! {ssu2_data, self(), [Intro, Intro, Intro]},
     ?assertEqual(ok, await_warned(Peer, 1, 5000)),
+    ?assertEqual([], drain(200)),
     %% A different kind from the same peer adds its own key.
     i2p_peer ! {ssu2_data, self(), [block(relay_tag_request)]},
     ?assertEqual(ok, await_warned(Peer, 2, 5000)),
     %% Repeats add nothing.
     i2p_peer ! {ssu2_data, self(), [Intro, Intro]},
     ?assertEqual(ok, await_warned(Peer, 2, 1000)),
+    ?assertEqual([], drain(200)),
     ?assertEqual(2, maps:size(warned(Peer))).
 
 %% --------------------------------------------------------------------------
@@ -213,12 +218,12 @@ block(path_response) ->
 %% Helpers
 %% --------------------------------------------------------------------------
 
-send_and_await(Kind) ->
+send_quiet(Kind) ->
     i2p_peer ! {ssu2_data, self(), [block(Kind)]},
     receive
         {event, {ssu2_block_unhandled, Got}} -> Got
-    after 5000 ->
-        ct:fail({no_unhandled_event, Kind})
+    after 200 ->
+        no_event
     end.
 
 drain(Timeout) ->

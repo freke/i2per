@@ -49,7 +49,8 @@ checked.
     listener_child/3,
     start_connection/1,
     connection_count/0,
-    connection_limit/0
+    connection_limit/0,
+    listening/0
 ]).
 -export([init/1]).
 
@@ -116,6 +117,33 @@ connection_limit() ->
         {ok, Value} when is_integer(Value), Value >= 0 -> Value;
         _ -> ?DEFAULT_MAX_CONNECTIONS
     end.
+
+-doc """
+Whether a boot listener is bound.
+
+Output: `true` when a live listener child sits under this supervisor. A
+supervisor started without a boot listener -- the embedded and test boot,
+`f:start_link/0` -- reports `false` even though the supervisor is running,
+which is the distinction `f:i2p_status_data:view/0` needs to say "not serving"
+without also claiming the transport is disabled.
+""".
+-spec listening() -> boolean().
+listening() ->
+    case whereis(?MODULE) of
+        undefined ->
+            false;
+        Sup ->
+            lists:any(
+                fun
+                    ({Id, Pid, _Type, _Modules}) -> is_pid(Pid) andalso is_listener(Id);
+                    (_) -> false
+                end,
+                supervisor:which_children(Sup)
+            )
+    end.
+
+is_listener({listener, _Port, _Unique}) -> true;
+is_listener(_Other) -> false.
 
 -doc """
 A `temporary` worker child spec for one connection process.

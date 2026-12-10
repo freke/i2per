@@ -68,6 +68,12 @@ Two replacements, both lossless and both reversible by the reader:
   - a tuple becomes a JSON array, since a tuple is an ordered sequence and the
     array preserves both the order and the arity.
 
+A third is lossy in the only sense that matters here — a reference, pid, port
+or fun is process-local state no client can use — but it must not be a crash:
+those become their printed form, which at least identifies the object in a bug
+report. A tunnel build's `timer_ref` reaching the wire is how this clause came
+to exist.
+
 A binary that *is* valid UTF-8 is left alone: it is a string, which is what the
 caller meant. The `is_control` clause keeps JSON's own restriction — an encoded
 control character is not a valid string in JSON either, so those go to base64
@@ -87,6 +93,10 @@ to_jsonable(Tuple) when is_tuple(Tuple) ->
     [to_jsonable(E) || E <- tuple_to_list(Tuple)];
 to_jsonable(List) when is_list(List) ->
     [to_jsonable(E) || E <- List];
+to_jsonable(Handle) when
+    is_reference(Handle); is_pid(Handle); is_port(Handle); is_function(Handle)
+->
+    iolist_to_binary(io_lib:format("~0p", [Handle]));
 to_jsonable(Value) ->
     Value.
 

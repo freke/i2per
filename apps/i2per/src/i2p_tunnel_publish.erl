@@ -239,15 +239,18 @@ lease_or_pending(error, Dest, Seed, DestHash, InLen, State) ->
     end.
 
 -doc """
-The periodic pool tick: refresh published LeaseSets, top pools up to their
-configured targets, serve per-session length demands.
+The periodic pool tick: decay pool pauses, refresh published LeaseSets, top
+pools up to their configured targets, serve per-session length demands.
 
 Input: `State` — the manager state. Output: the state after at most one build
-per direction per tick was queued and stale publications were retried.
+per direction per tick was queued and stale publications were retried. A pool
+paused by consecutive timeouts contributes no target builds this round;
+per-session length demands are unaffected.
 """.
 -spec do_pool_tick(i2p_tunnel_srv:tunnel_srv_state()) -> i2p_tunnel_srv:tunnel_srv_state().
 do_pool_tick(State) ->
-    refresh_published(pool_tick_demands(pool_tick_base(State))).
+    Ticked = i2p_tunnel_build:tick_backoff(State),
+    refresh_published(pool_tick_demands(pool_tick_base(Ticked))).
 
 -doc """
 Expire aged tunnels.
@@ -389,7 +392,19 @@ build_and_publish(Dest, Seed, Gw, Tid, UntilSec, #{local := Local}) ->
         tunnel_id => Tid,
         end_date => (UntilSec * 1000) band 16#FFFFFFFF
     },
-    LS = i2p_leaset:build(Dest, NowSec, ?LS_VALID_DAYS, [Lease], Seed),
+    %% Service records / LS2 options (Proposal 167): an operator may attach
+    %% extra entries to the LeaseSet properties Mapping via the
+    %% `lease_set_options` application env (a map of binary key => binary value).
+    %% These are merged verbatim; service-record keys are validated by
+    %% `m:i2p_service_record` but never rejected here, so a typo surfaces in
+    %% the signed LeaseSet rather than silently dropping the publication.
+    LeaseSetOpts = application:get_env(i2per, lease_set_options, #{}),
+    Props =
+        case LeaseSetOpts of
+            M when is_map(M) -> M;
+            _ -> #{}
+        end,
+    LS = i2p_leaset:build(Dest, NowSec, ?LS_VALID_DAYS, Props, [Lease], Seed),
     StoreOutcome = store_own_lease(LS, NowSec),
     %% Refused by our own NetDb. `added` and `updated` are the two that mean the
     %% local copy is live; the rest mean it was judged older than, from the future
@@ -453,8 +468,11 @@ send_to(LsBin, LS, Targets) ->
 %% per direction each. App env `tunnel_pool` counts active plus pending
 %% builds; while an inbound build is still in flight the outbound arm waits
 %% so its fallback (build the missing reply path first) does not queue a
-%% duplicate inbound every tick. Without the app env this is a no-op
-%% (manual-builds-only mode).
+%% duplicate inbound every tick. Once the pool's timeout streak reaches the
+%% direct-reply threshold, that fallback becomes a direct OTBRM delivery to
+%% our own router, so the outbound arm no longer waits on a reply path that
+%% keeps failing. Without the app env this is a no-op (manual-builds-only
+%% mode).
 -spec pool_tick_base(i2p_tunnel_srv:tunnel_srv_state()) ->
     i2p_tunnel_srv:tunnel_srv_state().
 pool_tick_base(State) ->
@@ -475,15 +493,16 @@ pool_tick_env({ok, #{outbound := OutTarget, inbound := InTarget} = Pool}, State)
     NeedOut = OutTarget - (map_size(Tunnels) + map_size(Pending)),
     ReplyPathReady =
         map_size(Inbound) > 0 orelse map_size(PendingIn) =:= 0,
+    ClientReady = not i2p_tunnel_build:backoff_active(client, State),
     State1 =
-        case NeedOut > 0 andalso ReplyPathReady of
+        case NeedOut > 0 andalso ReplyPathReady andalso ClientReady of
             true -> i2p_tunnel_build:do_build_outbound(State);
             false -> State
         end,
     #{pending_in := PendingIn1, inbound := Inbound1} = State1,
     State2 =
         case InTarget - (map_size(Inbound1) + map_size(PendingIn1)) of
-            Need when Need > 0 -> i2p_tunnel_build:do_build_inbound(State1);
+            Need when Need > 0, ClientReady -> i2p_tunnel_build:do_build_inbound(State1);
             _ -> State1
         end,
     exploratory_arm(State2, ExpTarget, ExpHops);
@@ -495,12 +514,23 @@ pool_tick_env(_, State) ->
 %% (exploratory outbound builds need an exploratory reply path). Counts
 %% include only builds tagged for the exploratory pool. The pool is
 %% off unless `exploratory => N` is configured; ExpTarget 0 disables it.
+%% A pool paused by consecutive timeouts skips both arms: an outbound build
+%% with no reply path falls back to an inbound one in the same pool.
 -spec exploratory_arm(
     i2p_tunnel_srv:tunnel_srv_state(), non_neg_integer(), 1..?NUM_HOPS
 ) -> i2p_tunnel_srv:tunnel_srv_state().
 exploratory_arm(State, 0, _) ->
     State;
 exploratory_arm(State, ExpTarget, ExpHops) ->
+    case i2p_tunnel_build:backoff_active(exploratory, State) of
+        true -> State;
+        false -> exploratory_build(State, ExpTarget, ExpHops)
+    end.
+
+-spec exploratory_build(
+    i2p_tunnel_srv:tunnel_srv_state(), non_neg_integer(), 1..?NUM_HOPS
+) -> i2p_tunnel_srv:tunnel_srv_state().
+exploratory_build(State, ExpTarget, ExpHops) ->
     Exploratory = maps:get(exploratory, State, #{}),
     ExploratoryIn = maps:get(exploratory_in, State, #{}),
     Pending = maps:get(pending, State, #{}),

@@ -175,15 +175,25 @@ relay_coord_serves_a_tag_through_the_router(Config) ->
     Host = application:get_env(?APP, host, <<"127.0.0.1">>),
     TcpPort = application:get_env(?APP, port, 9150),
     RouterLocal = i2p_identity:build_local(Id, Host, TcpPort, maps:get(sign_seed, Id)),
-    {ok, Ssu2Opts} = i2p_router_info:ssu2_address_options(maps:get(ri, RouterLocal)),
+    %% A private boot host is not published as a dialable SSU2 endpoint, but the
+    %% listener still binds the configured port with the local key material.
+    [Ssu2Addr] = [
+        A
+     || A <- i2p_router_info:addresses(maps:get(ri, RouterLocal)),
+        maps:get(transport, A) =:= <<"SSU2">>
+    ],
+    Ssu2AddrOpts = maps:get(options, Ssu2Addr),
+    ?assertEqual(undefined, maps:get(<<"host">>, Ssu2AddrOpts, undefined)),
+    ?assertEqual(undefined, maps:get(<<"port">>, Ssu2AddrOpts, undefined)),
+    {ok, Ssu2Port} = application:get_env(?APP, ssu2_port),
 
     {PeerListener, PeerLocal, PeerRIBinary} = peer_with_listener(<<"127.0.0.1">>),
     RemoteOpts =
         #{
-            host => maps:get(host, Ssu2Opts),
-            port => maps:get(port, Ssu2Opts),
-            static_key => maps:get(static_key, Ssu2Opts),
-            intro_key => maps:get(intro_key, Ssu2Opts)
+            host => <<"127.0.0.1">>,
+            port => Ssu2Port,
+            static_key => maps:get(static_pub, RouterLocal),
+            intro_key => maps:get(intro_key, RouterLocal)
         },
     {ok, PeerPid, _Keys} =
         i2p_ssu2_conn:connect(PeerLocal, RemoteOpts, PeerRIBinary, PeerListener),

@@ -6,7 +6,157 @@ CI refuses a tag that disagrees.
 
 ## [Unreleased]
 
-_(nothing yet)_
+### Changed
+
+- `just live-smoke` with `--live` now runs the shape of a deployed router
+  instead of the hermetic self-dial: listeners bind all interfaces, SSU2 is
+  enabled and a small tunnel pool is configured, so external-address discovery,
+  peer tests and tunnel builds are exercised. The live gate also fails when a
+  window of at least two minutes builds no tunnel; peer count alone used to
+  report success with zero tunnels (#37KT3WX).
+
+- `router.version` is now `0.9.66` (was `0.9.65`): 0.9.46 (ECIES replies),
+  0.9.65 (Prop168 STB bandwidth), 0.9.66 (LS2 service records, Proposal 167)
+  and 0.9.68 (tunnel testing) are implemented. Service records live in the LS2
+  `properties` Mapping (`i2p_service_record`); operators attach them via the
+  `lease_set_options` application env, and SAM `NAMING LOOKUP ... OPTIONS=true`
+  returns them. Capabilities continue to be advertised via
+  `i2p_router_info:caps_string/3` (bandwidth class, `R`/`U`, floodfill marker).
+  (ticket 3QSJ802)
+
+### Added
+
+- Spec-compliance features from ticket WCENW5E: (1) DatabaseLookup now sets
+  the ECIESFlag (bit 4, 0.9.46) with enclosed ECIES reply keys and replies to
+  ECIES routers with an Existing Session–sealed DatabaseStore/SearchReply —
+  the spec's AEAD reply path (`i2p_i2np:db_lookup_ecies/5`,
+  `db_lookup_ecies_via_tunnel/6`); the version
+  gate is `router.version >= 0.9.46` per the spec's "must only be set when
+  sending to routers with version 0.9.46 or higher", and `router.version` is
+  now 0.9.46. (2) Tunnel build requests now parse the Prop168 Mapping of
+  build options (`i2p_tunnel:parse_build_options/1`) and the hop replies
+  include the `b` bandwidth option when the request specified `m` or `r`
+  (`i2p_tunnel:apply_build_reply/4`, Prop168 0.9.65); the creator records the
+  minimum reported `b` in the outbound tunnel entry. (3) 0.9.68 tunnel
+  testing: each established outbound tunnel receives a DeliveryStatus
+  through the tunnel every minute; receipts are matched by message ID and
+  reported by the endpoint dispatcher, and outstanding tests time out with
+  counters (`tunnel_tests_sent`, `tunnel_tests_ok`, `tunnel_test_timeouts`).
+  An unanswered test marks its tunnel failed and retires it from the active
+  map (`tunnel_failed_outbound_timeout`). Client lookups for types 2-4
+  (LS2 options in HostReply) and owner-side LS2 service records are not in
+  this pass — see the WCENW5E ticket for the scope decision.
+
+- Tunnel bandwidth parameters, Prop168 (ticket THBTECT — the remaining
+  creator side of the "Tunnel bandwidth parameters" feature, API 0.9.65):
+  outbound tunnel builds now carry the build-options Mapping on the tunnel's
+  gateway record — the creator's capacity probe, `m`/`r` of 0 so the gateway
+  replies with its capacity (`b`). The gateway clamps its `b` reply to the
+  request's `l` limit ("only to IBGW"), and the creator-side builder
+  `i2p_tunnel:build_options/1` enforces the constraint `m <= r <= l` (`r`
+  clamped into range, `m > l` an error). The figure is recorded as before —
+  the outbound tunnel entry type now includes the `bandwidth` field, filled
+  in by the tunnel builder when the build completes.
+
+- A `published_private` smoke profile that publishes the (possibly private) host address with `ntcp2_published=true` and `allow_private_host=true`, mirroring i2pd's LAN behaviour, so an i2per router can receive tunnel build replies on a LAN/VPN instead of being introducer-only (#28JHW04). Selectable via `--profile published_private` in `scripts/live_smoke.escript`.
+
+- A completed SSU2 peer test discovers the router's external SSU2 endpoint from
+  Charlie's message-7 Address block and republishes the RouterInfo over the
+  observed host and port when neither UPnP nor a pinned `published_host` applies
+  (#7ZVJ155). Charlie sends message 7 under Alice's introduction key as the spec
+  requires, so a router behind NAT can become reachable without manual
+  configuration.
+
+- Established SSU2 Data packets now provide a second external-address discovery
+  path: their type-13 Address blocks (i2pd's path probes carry one) are reported
+  by the session and forwarded to the peer manager only when two distinct peers
+  agree on the endpoint, with a minimum interval between republishes (#CEAGAC5).
+  The peer-test path, the `published_host` pin and the live-network publicness
+  gate are unchanged.
+
+- Peer-test / Charlie chain observability counters and debug logging so a live
+  `no_charlie_report` run can be diagnosed from counter snapshots: candidate pool
+  size, dial attempt/success/failure, and message 1-7 chain counters in
+  `i2p_counters`, wired through `i2p_peertest_coord` and `i2p_ssu2_conn`
+  (#JD5CHPH).
+
+### Fixed
+
+- Tunnel builds on a firewalled router could never complete: the nearest hop
+  (and the OBEP under the direct reply fallback) must hand the build reply to
+  us directly, and with no session to us it drops the message, because our
+  unpublished RouterInfo advertises no dialable address. The build path now
+  asks the peer manager for a session with that hop as the request goes out, so
+  the dial runs while the build travels the path. Counted as
+  `tunnel_build_reply_peer_requests` (#37KT3WX).
+
+- Ordinary-session SSU2 external-address observations now move only the host
+  of the published RouterInfo, never the port. A peer's view of our source port
+  is not a listener address; treating it as one republished the RouterInfo with
+  a port Charlie cannot dial and destabilised the peer test (#XMTWNYY). The
+  peer-test message-7 path still publishes the observed port when a NAT rewrites
+  it, and an unchanged host no longer triggers a re-sign.
+
+- Live inbound and outbound tunnel builds timed out every time (12/12 in 300s):
+  no client tunnels, no LeaseSet, no SAM. The build STB travelled as a garlic
+  clove with `{router, Hash}` delivery inside an already router-directed
+  ECIES/Noise-N envelope, and i2pd's ECIES clove handler
+  (`GarlicDestination::HandleECIESx25519GarlicClove`) accepts destination,
+  local and tunnel delivery only — it logged `Unexpected delivery type` and
+  discarded the clove, so the STB never reached the build machinery and no
+  reply could ever return. The clove is now LOCAL-delivered (`payload[0] = 0`,
+  as i2pd's own `WrapECIESX25519MessageForRouter` writes it), while the router
+  hash still names the envelope recipient and the dial target (#S06CRGS).
+
+- A tunnel pool whose inbound builds kept timing out starved the outbound arm
+  forever: the outbound tick fell back to building another inbound reply path,
+  so no outbound STB was ever sent and no outbound build outcome was recorded.
+  After three consecutive timeouts the outbound arm now names our own router with
+  `next-tunnel-ID = 0` and delivers the OTBRM directly, restoring outbound
+  progress until an inbound reply path works again (#ZA4KMKD).
+
+- SSU2 dial selection now prefers routers with a directly published address
+  (NTCP2, or a published SSU2 address) over firewalled routers that can only be
+  reached through introducer machinery, and drops routers with no dialable
+  address from top-up passes. This reduces SSU2 handshake timeouts on the live
+  network by avoiding introducer-backed dials unless no directly dialable peer
+  is available (#5QNW2Y1).
+
+- An SSU2 peer test now reports Charlie's observed external endpoint whenever
+  message 7 arrives, not only when the test concludes `reachable`, so a router
+  behind NAT can learn the public address it must assert before its first
+  successful inbound test (#BT0MPG9). The typed peer-test outcome and the
+  discovered (or undiscovered) external address are logged at `info`.
+
+- An SSU2 listener bound to a loopback address retried every outbound handshake
+  into a kernel `einval` and parked as `{handshake_timeout, session_request}`,
+  indistinguishable from a peer that never answered. The send path now counts and
+  logs refused datagrams, boot warns when a live router binds SSU2 to loopback,
+  and a loopback-bound dial to a non-loopback peer falls back to NTCP2 at once
+  with a `{local_address_unroutable, Host}` park reason (#G6VD536).
+
+- NetDb growth lagged i2pd in the same window (75 vs 144 routers): exploration
+  now runs every 60 s instead of 120 s, probes 4 floodfills and 4
+  non-floodfills per pass instead of 3, returns up to 8 peers per
+  DatabaseSearchReply instead of 4, peer top-up now targets 20 managed peers
+  (batch 5) instead of 10 (batch 3), and RouterInfos learned from an SSU2
+  peer test are stored in the NetDb instead of being used only for the test
+  (#QVPGBAY).
+
+- UPnP discovery queried only `InternetGatewayDevice:1`, so gateways that answer
+  only `InternetGatewayDevice:2`, `upnp:rootdevice` or `ssdp:all` were missed
+  and the router reported `no_gateway` even when a gateway was present; every
+  responding location is now tried in turn instead of only the first. Discovery
+  failures and the manual `published_host` fallback are documented in the
+  service moduledoc (#C2XSEV1).
+
+- The SSU2 peer-test message-4 deadline now measures idle-deferral progress
+  instead of reporting while the session is alive: while the in-session
+  message 1 is still queued or unacked the deadline extends instead of
+  reporting `no_charlie_report` (the SSU2 spec delegates message 1-4 delivery
+  to the data-phase ACK and retransmission processes and sets no peer-test
+  timeout), and the genuinely-absent conclusion now requires the leg to have
+  left the data phase (#P32DAPT).
 
 ## [0.10.0] — 2026-11-10
 

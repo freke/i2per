@@ -1,0 +1,50 @@
+%% Example live sys.config for a router that actually joins the network.
+%% Copy this over config/sys.config (or pass with -config) for a live/NATed
+%% deployment. The shipped config/sys.config defaults to the loopback profile
+%% (live_network=false, host=127.0.0.1, ssu2 disabled); this file is the one an
+%% operator edits from instead of hand-assembling those values (#YDE94Z4).
+[
+    {i2per, [
+        {data_dir, "./data"},
+        {seeds, []},
+        {host, <<"192.168.1.10">>},
+        %% Bind NTCP2/SSU2 listeners on all interfaces so a hand-provisioned
+        %% live router is reachable; `host` above is the published address.
+        {listen_host, <<"0.0.0.0">>},
+        {port, 9150},
+        {allow_private_host, true},
+        %% A NATed router learns its public address from the UPnP gateway
+        %% after boot and republishes over it. Pin `published_host` instead
+        %% if the gateway has no UPnP or the mapping is made by hand.
+        {upnp, true},
+        {published_host, undefined},
+        {ntcp2_published, true},
+        {transit_max_tunnels, 10},
+        {transit_bandwidth_kbps, 64},
+        {tunnel_build_rate, 1},
+        {max_ntcp2_connections, 64},
+        {max_sam_sessions, 32},
+        {max_ssu2_sessions, 32},
+        {live_network, true},
+        {ssu2, prefer_udp},
+        {tunnel_pool, #{
+            outbound => 3,
+            inbound => 3,
+            exploratory => 2
+        }},
+        {reseed, [{enabled, true}]}
+    ]},
+    {kernel, [
+        {logger_level, notice},
+        {logger, [
+            {handler, default, logger_std_h, #{
+                formatter => {logger_formatter, #{
+                    single_line => true,
+                    template => [time, " ", level, " ", mfa, ": ", msg, "\n"]}},
+                config => #{type => standard_io}
+            }}
+        ]},
+        {inet_dist_listen_min, 43690},
+        {inet_dist_listen_max, 43699}
+    ]}
+].

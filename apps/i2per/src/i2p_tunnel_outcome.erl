@@ -55,7 +55,7 @@ Announce a tunnel build that did not produce a usable tunnel.
 Input: the direction and why it failed (`rejected` when a hop declined, `invalid`
 when the records did not survive processing). Output: `ok`.
 """.
--spec failed(i2p_events:direction(), rejected | invalid) -> ok.
+-spec failed(i2p_events:direction(), rejected | invalid | timeout) -> ok.
 failed(Direction, Why) ->
     ok = i2p_counters:add(counter_name({tunnel_failed, Direction, Why}), 1),
     i2p_events:notify({tunnel_failed, Direction, Why}).
@@ -93,16 +93,20 @@ would mean building atoms at runtime from event data.
     | tunnels_built_outbound
     | tunnels_failed_inbound_invalid
     | tunnels_failed_inbound_rejected
+    | tunnels_failed_inbound_timeout
     | tunnels_failed_outbound_invalid
     | tunnels_failed_outbound_rejected
+    | tunnels_failed_outbound_timeout
     | tunnels_expired_inbound
     | tunnels_expired_outbound.
 counter_name({tunnel_built, inbound, _Hops}) -> tunnels_built_inbound;
 counter_name({tunnel_built, outbound, _Hops}) -> tunnels_built_outbound;
 counter_name({tunnel_failed, inbound, invalid}) -> tunnels_failed_inbound_invalid;
 counter_name({tunnel_failed, inbound, rejected}) -> tunnels_failed_inbound_rejected;
+counter_name({tunnel_failed, inbound, timeout}) -> tunnels_failed_inbound_timeout;
 counter_name({tunnel_failed, outbound, invalid}) -> tunnels_failed_outbound_invalid;
 counter_name({tunnel_failed, outbound, rejected}) -> tunnels_failed_outbound_rejected;
+counter_name({tunnel_failed, outbound, timeout}) -> tunnels_failed_outbound_timeout;
 counter_name({tunnel_expired, inbound}) -> tunnels_expired_inbound;
 counter_name({tunnel_expired, outbound}) -> tunnels_expired_outbound.
 
@@ -127,6 +131,6 @@ automatically, and a test asserts the set and the registry agree.
 counter_names() ->
     Vocabulary =
         [{tunnel_built, D, 0} || D <- [inbound, outbound]] ++
-            [{tunnel_failed, D, W} || D <- [inbound, outbound], W <- [rejected, invalid]] ++
+            [{tunnel_failed, D, W} || D <- [inbound, outbound], W <- [rejected, invalid, timeout]] ++
             [{tunnel_expired, D} || D <- [inbound, outbound]],
     lists:usort([counter_name(E) || E <- Vocabulary]).

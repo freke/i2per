@@ -288,13 +288,19 @@ site is not.
     config_in_force
     | started_as
     | online
-    %% The five log-only faults the tree records. Each has no possible subscriber:
+    %% The log-only faults the tree records. Each has no possible subscriber:
     %% none of them is about a pending lookup, so no event exists to describe it.
     | netdb_store_type_unsupported
     | unhandled_ssu2_block_peer
     | netdb_refused_routerinfo
     | reseed_failed
     | reseed_routerinfo_skipped
+    %% A datagram the UDP socket would not carry, and a listener that cannot
+    %% source one at all. Both are silent to the session, which only sees its
+    %% retransmits go unanswered, so the log is the only instrument that can
+    %% tell them apart from a dead peer. See #G6VD536.
+    | ssu2_send_failed
+    | ssu2_listener_unroutable
     %% ADR 0002's seven bus-carried rows. Named for the event that carries them,
     %% because the fact *is* the event: an operator's symptom and the announcement
     %% that answers it are the same thing here, so a second name for it would be a
@@ -363,7 +369,7 @@ checklist() ->
         config_in_force => #{level => notice, instrument => log},
         started_as => #{level => notice, instrument => log},
         online => #{level => notice, instrument => log},
-        %% Log-only faults. All five `warning`, because each is a peer or a
+        %% Log-only faults. Each is `warning`, because each is a peer or a
         %% source behaving in a way the operator may want to act on.
         netdb_store_type_unsupported => #{level => warning, instrument => log},
         unhandled_ssu2_block_peer => #{level => warning, instrument => log},
@@ -376,6 +382,20 @@ checklist() ->
         %% symptom at all -- the NetDb is a router short and every other line
         %% says the reseed succeeded. `#Q6NKB9P`.
         reseed_routerinfo_skipped => #{level => warning, instrument => log},
+        %% The SSU2 send path's two silent failures. Both are `warning` because
+        %% each is a datagram this router meant to send and could not, and
+        %% because at the shipped `notice` level a `debug` frame would leave the
+        %% operator with only the handshake timeouts the failures cause.
+        %%
+        %% `ssu2_send_failed` names the endpoint and the reason on every failed
+        %% send: a peer's unusable asserted endpoint and this router's own
+        %% unroutable bind address produce the same silence one layer up, and
+        %% only the reason separates them. `ssu2_listener_unroutable` is the
+        %% once-at-boot statement of the second cause, so an operator can fix
+        %% the configuration before the first timeout rather than after a burst
+        %% of them.
+        ssu2_send_failed => #{level => warning, instrument => log},
+        ssu2_listener_unroutable => #{level => warning, instrument => log},
         %% ADR 0002's seven bus-carried rows, one per entry, in the order the ADR's
         %% table lists them. No `level` on any of them: see `t:entry/0`.
         peer_connect_failed => #{instrument => bus},

@@ -280,7 +280,7 @@ clove_message(#{
 
 %%%%%%% Router ECIES Wrap/Unwrap %%%%%%%
 
--doc "Wrap cloves for a router, generating an ephemeral keypair.".
+-doc "Wrap cloves for a router (Noise_N one-time, i2pd-compatible).".
 -spec wrap_router([clove()], i2p_crypto:x25519_public_key()) ->
     i2p_i2np:i2np_message().
 wrap_router(Cloves, RouterPub) ->
@@ -297,9 +297,7 @@ wrap_router(Cloves, RouterPub) ->
 wrap_router(Cloves, RouterPub, EphPriv) ->
     Payload = encode_payload(Cloves),
     {H, Ck} = noise_n_garlic_init(RouterPub),
-    {CT, Tag, _H2, _Ck1} = i2p_crypto:noise_n_encrypt(
-        EphPriv, RouterPub, H, Ck, Payload
-    ),
+    {CT, Tag, _H2, _Ck1} = i2p_crypto:noise_n_encrypt(EphPriv, RouterPub, H, Ck, Payload),
     EphPub = i2p_crypto:x25519_public_key(EphPriv),
     Encrypted = <<EphPub/binary, CT/binary, Tag/binary>>,
     i2p_i2np:garlic(Encrypted).
@@ -307,18 +305,24 @@ wrap_router(Cloves, RouterPub, EphPriv) ->
 -doc "Unwrap a router-directed garlic message.".
 -spec unwrap_router(binary(), i2p_crypto:x25519_private_key()) ->
     {ok, [block()]} | error.
-unwrap_router(<<EphPub:32/binary, CTAndTag/binary>>, RouterPriv) ->
+unwrap_router(Encrypted, RouterPriv) when is_binary(Encrypted) ->
+    unwrap_router_legacy(Encrypted, RouterPriv).
+
+unwrap_router_legacy(<<EphPub:32/binary, CTAndTag/binary>>, RouterPriv) ->
     CTLen = byte_size(CTAndTag) - 16,
-    <<CT:CTLen/binary, Tag:16/binary>> = CTAndTag,
-    RouterPub = i2p_crypto:x25519_public_key(RouterPriv),
-    {H, Ck} = noise_n_garlic_init(RouterPub),
-    case i2p_crypto:noise_n_decrypt(RouterPriv, EphPub, H, Ck, CT, Tag) of
-        {ok, Payload, _H2, _Ck1} ->
-            decode_payload(Payload);
-        error ->
-            error
+    case CTLen >= 0 of
+        false ->
+            error;
+        true ->
+            <<CT:CTLen/binary, Tag:16/binary>> = CTAndTag,
+            RouterPub = i2p_crypto:x25519_public_key(RouterPriv),
+            {H, Ck} = noise_n_garlic_init(RouterPub),
+            case i2p_crypto:noise_n_decrypt(RouterPriv, EphPub, H, Ck, CT, Tag) of
+                {ok, Payload, _H2, _Ck1} -> decode_payload(Payload);
+                error -> error
+            end
     end;
-unwrap_router(_, _) ->
+unwrap_router_legacy(_, _) ->
     error.
 
 %%%%%%% %%% Existing Session (RGarlic) %%%%%%%
@@ -562,8 +566,8 @@ decode_tlv_block(garlic_clove, Data) ->
 decode_tlv_block(Type, Data) ->
     #{type => Type, data => Data}.
 
-%% Noise N init for ECIES garlic (no null terminator in protocol name)
+%% Noise N init for ECIES garlic (Noise_N_25519_ChaChaPoly_SHA256).
 noise_n_garlic_init(StaticPub) ->
-    H0 = crypto:hash(sha256, <<"Noise_N_25519_ChaChaPoly_SHA256">>),
+    {H0, Ck0} = i2p_crypto:noise_n_initialize(),
     H1 = i2p_crypto:mixhash(H0, StaticPub),
-    {H1, H0}.
+    {H1, Ck0}.

@@ -366,7 +366,8 @@ Raw ChaCha20 stream cipher encryption/decryption (no authentication).
 Used for the iterative reply record encryption in ECIES tunnel build replies:
 the OBEP encrypts each reply record with ChaCha20 (stream cipher, not AEAD),
 using the reply key and a 12-byte IV where `IV[4] = record_position`. The
-counter portion of the OTP 16-byte IV is zeroed.
+counter portion of the 16-byte IV is supplied by the caller; i2pd's reply
+layering uses counter 1 (`f:chacha20_crypt/4`).
 
 This is an XOR stream cipher, so decryption is the same operation.
 

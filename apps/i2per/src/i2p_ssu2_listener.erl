@@ -232,18 +232,29 @@ init({Host, Port, LocalKeys, Owner, Coordinator}) ->
             {stop, badarg}
     end.
 
+%% Open one socket per address family, so an IPv4-bound listener can still
+%% send to (and receive from) IPv6 peers, and vice versa. The primary socket
+%% follows the configured host; the other family is opened on the wildcard
+%% address and the same bound port, so both families share one port. A family
+%% that cannot be opened is simply absent -- sending to a peer of that family
+%% then fails loudly instead of crashing the listener.
 open_socket(IPAddress, Port, LocalKeys, Owner, Coordinator) ->
-    case
-        gen_udp:open(Port, [
-            binary, {active, ?ACTIVE_BUDGET}, {reuseaddr, true}, {ip, IPAddress}
-        ])
-    of
-        {ok, Sock} ->
-            {ok, BoundPort} = inet:port(Sock),
+    PrimaryFamily = address_family(IPAddress),
+    case open_primary(PrimaryFamily, IPAddress, Port) of
+        {ok, PrimarySock} ->
+            {ok, BoundPort} = inet:port(PrimarySock),
+            SecondarySock = open_secondary(other_family(PrimaryFamily), BoundPort),
+            Socks0 = #{PrimaryFamily => PrimarySock},
+            Socks =
+                case SecondarySock of
+                    undefined -> Socks0;
+                    S -> maps:put(other_family(PrimaryFamily), S, Socks0)
+                end,
+            ok = warn_if_unroutable(IPAddress),
             erlang:monitor(process, Owner),
             catch register(i2p_ssu2_listener, self()),
             {ok, #{
-                sock => Sock,
+                socks => Socks,
                 port => BoundPort,
                 armed => ?ACTIVE_BUDGET,
                 local => LocalKeys,
@@ -261,12 +272,87 @@ open_socket(IPAddress, Port, LocalKeys, Owner, Coordinator) ->
             {stop, Reason}
     end.
 
+-spec address_family(inet:ip_address()) -> inet | inet6.
+address_family(Addr) when is_tuple(Addr), tuple_size(Addr) == 4 -> inet;
+address_family(_) -> inet6.
+
+-spec other_family(inet | inet6) -> inet | inet6.
+other_family(inet) -> inet6;
+other_family(inet6) -> inet.
+
+-spec open_primary(inet | inet6, inet:ip_address(), 0..65535) ->
+    {ok, port()} | {error, term()}.
+open_primary(inet, IPAddress, Port) ->
+    gen_udp:open(Port, [
+        binary, {active, ?ACTIVE_BUDGET}, {reuseaddr, true}, {ip, IPAddress}
+    ]);
+open_primary(inet6, IPAddress, Port) ->
+    gen_udp:open(Port, [
+        binary,
+        {active, ?ACTIVE_BUDGET},
+        {reuseaddr, true},
+        {ip, IPAddress},
+        {ipv6_v6only, true}
+    ]).
+
+-spec open_secondary(inet | inet6, 0..65535) -> port() | undefined.
+open_secondary(inet, Port) ->
+    Bind = {0, 0, 0, 0},
+    case
+        gen_udp:open(Port, [
+            binary, {active, ?ACTIVE_BUDGET}, {reuseaddr, true}, {ip, Bind}
+        ])
+    of
+        {ok, Sock} -> Sock;
+        {error, _Reason} -> undefined
+    end;
+open_secondary(inet6, Port) ->
+    Bind = {0, 0, 0, 0, 0, 0, 0, 0},
+    case
+        gen_udp:open(Port, [
+            binary,
+            {active, ?ACTIVE_BUDGET},
+            {reuseaddr, true},
+            {ip, Bind},
+            {ipv6_v6only, true}
+        ])
+    of
+        {ok, Sock} -> Sock;
+        {error, _Reason} -> undefined
+    end.
+
+%% A loopback-bound socket can only source datagrams to loopback: the kernel
+%% refuses anything else with `einval` before it reaches the wire. A live node
+%% configured this way would retransmit every outbound handshake to its budget
+%% and then exit `{handshake_timeout, session_request}`, and each of those looks
+%% exactly like a peer that never answered. Say the real cause once, at boot,
+%% rather than leaving it to be inferred from the timeouts (see #G6VD536).
+%%
+%% Gated on `live_network` because that is the switch that makes outbound SSU2
+%% meaningful; the loopback listeners this project's own tests and coordinators
+%% bind are local by design, and warning about each of them would be noise.
+warn_if_unroutable(IPAddress) ->
+    case i2p_addr_policy:family(IPAddress) =:= loopback andalso live_network() of
+        true ->
+            i2p_log:emit(
+                ssu2_listener_unroutable,
+                "SSU2 listener bound to loopback ~0p: outbound SSU2 datagrams to "
+                "non-loopback peers will fail; set `host` to this router's routable address",
+                [IPAddress]
+            );
+        false ->
+            ok
+    end.
+
+live_network() ->
+    application:get_env(i2per, live_network) =:= {ok, true}.
+
 handle_call(port, _From, State = #{port := Port}) ->
     {reply, Port, State};
 handle_call(_Other, _From, State) ->
     {noreply, State}.
 
-handle_cast({send, Datagram, Endpoint}, State = #{sock := Sock}) ->
+handle_cast({send, Datagram, Endpoint}, State) ->
     Size = byte_size(Datagram),
     i2p_log:debug({listener_send, self(), Endpoint, Size}, []),
     %% The single funnel for every outbound datagram — data, keepalives,
@@ -274,12 +360,7 @@ handle_cast({send, Datagram, Endpoint}, State = #{sock := Sock}) ->
     %% the only place a byte can be charged once and counted once. A resend
     %% therefore counts again, which is what bytes-on-the-wire means.
     ok = i2p_counters:add(ssu2_bytes_out, Size),
-    %% A send that cannot be made -- an unreachable or unusable endpoint
-    %% asserted by a peer -- is not a failure of this process. Crashing on it
-    %% would take the whole listener down, guaranteeing that the next datagram
-    %% (including one to a reachable peer) gets dropped. The byte count is
-    %% already charged beside it, so only the datagram is lost.
-    _ = gen_udp:send(Sock, Endpoint, Datagram),
+    ok = send_datagram(State, Endpoint, Datagram),
     {noreply, State};
 handle_cast({register_pending, Pid, Endpoint}, State) ->
     %% Keyed by this listener (self()) as well as the endpoint: the table is
@@ -297,29 +378,29 @@ handle_cast({register_relay_tag, Tag, Pid, Expires}, State) ->
 %% is the one place a byte can be counted exactly once. Kept as its own clause and
 %% not folded into the `{send, ...}` one above because a reply is not session
 %% traffic, and a reader of the counter should be able to see that.
-handle_cast({charlie_reply, {Datagram, Endpoint}}, State = #{sock := Sock}) ->
+handle_cast({charlie_reply, {Datagram, Endpoint}}, State) ->
     Size = byte_size(Datagram),
     i2p_log:debug({charlie_msg7_reply, Endpoint, Size}, []),
     ok = i2p_counters:add(ssu2_bytes_out, Size),
-    %% A send that cannot be made -- an unreachable or unusable endpoint
-    %% asserted by a peer -- is not a failure of this process. Crashing on it
-    %% would take the whole listener down, guaranteeing that the next datagram
-    %% (including one to a reachable peer) gets dropped. The byte count is
-    %% already charged beside it, so only the datagram is lost.
-    _ = gen_udp:send(Sock, Endpoint, Datagram),
+    ok = send_datagram(State, Endpoint, Datagram),
     {noreply, State};
 handle_cast({charlie_reply, _Malformed}, State) ->
     {noreply, State};
 handle_cast(_Other, State) ->
     {noreply, State}.
 
-handle_info({udp, Sock, IP, PortNum, Datagram}, State = #{sock := Sock}) ->
-    %% Charged on arrival, before classification. UDP preserves message
-    %% boundaries, so this is the exact datagram size with no framing guesswork
-    %% in it.
-    ok = i2p_counters:add(ssu2_bytes_in, byte_size(Datagram)),
-    State1 = rearm(Sock, State),
-    {noreply, classify(self(), Datagram, IP, PortNum, State1)};
+handle_info({udp, Sock, IP, PortNum, Datagram}, State = #{socks := Socks}) ->
+    case lists:member(Sock, maps:values(Socks)) of
+        true ->
+            %% Charged on arrival, before classification. UDP preserves message
+            %% boundaries, so this is the exact datagram size with no framing guesswork
+            %% in it.
+            ok = i2p_counters:add(ssu2_bytes_in, byte_size(Datagram)),
+            State1 = rearm(Sock, State),
+            {noreply, classify(self(), Datagram, IP, PortNum, State1)};
+        false ->
+            {noreply, State}
+    end;
 handle_info({'DOWN', _MRef, process, Pid, _Info}, State = #{charlie := Pid}) ->
     %% The responder died on unauthenticated input, which is what it is for. The
     %% socket owner does not die with it, and does not lose its send path: replace
@@ -370,8 +451,88 @@ rearm(Sock, State = #{armed := 1}) ->
 rearm(_Sock, State = #{armed := Left}) ->
     State#{armed := Left - 1}.
 
-terminate(_Reason, #{sock := Sock}) ->
-    catch gen_udp:close(Sock),
+%% One outbound datagram on the socket, with the outcome recorded instead of
+%% discarded.
+%%
+%% `gen_udp:send/4` reports an unusable socket or endpoint as `{error, Reason}`,
+%% and a malformed endpoint by raising `badarg`. Neither is a reason to take this
+%% process down: the listener owns the only socket, so its death would drop every
+%% other session's datagrams too. But silently treating both as success is what
+%% made a loopback-bound listener look like a peer that never answers, so both
+%% are counted and named (see #G6VD536).
+%%
+%% The catch stays because a peer-asserted endpoint is not this process's value
+%% to validate; every other failure path in the tree is allowed to crash.
+-spec send_datagram(map(), term(), binary()) -> ok.
+send_datagram(State, Endpoint, Datagram) ->
+    Sock = socket_for(State, Endpoint),
+    SockFamily = socket_family(State, Sock),
+    PeerFamily = peer_family(Endpoint),
+    case Sock of
+        undefined ->
+            record_send_failure(Endpoint, no_socket, SockFamily, PeerFamily);
+        _ ->
+            try gen_udp:send(Sock, Endpoint, Datagram) of
+                ok ->
+                    ok;
+                {error, Reason} ->
+                    record_send_failure(Endpoint, Reason, SockFamily, PeerFamily)
+            catch
+                Class:Reason ->
+                    record_send_failure(Endpoint, {Class, Reason}, SockFamily, PeerFamily)
+            end
+    end.
+
+%% The counter is the total; the warning is the only place the endpoint and the
+%% reason survive, and those are what separate "this peer's asserted endpoint is
+%% no good" from "this listener cannot source remote traffic at all".
+-spec record_send_failure(
+    {term(), term()}, atom() | {atom(), term()}, inet | inet6 | undefined, inet | inet6
+) -> ok.
+record_send_failure(Endpoint, Reason, SockFamily, PeerFamily) ->
+    ok = i2p_counters:add(ssu2_send_errors, 1),
+    i2p_log:emit(
+        ssu2_send_failed,
+        "SSU2 send failed: endpoint=~0p reason=~0p socket_family=~0p peer_family=~0p",
+        [Endpoint, Reason, SockFamily, PeerFamily]
+    ).
+
+%% Pick the socket whose address family matches the peer endpoint.
+-spec socket_for(map(), term()) -> port() | undefined.
+socket_for(#{socks := Socks}, Endpoint) ->
+    {IP, _Port} = Endpoint,
+    Family = peer_family_ip(IP),
+    case maps:get(Family, Socks, undefined) of
+        undefined ->
+            %% Fall back to whatever socket exists; the send will fail loudly.
+            case maps:values(Socks) of
+                [S | _] -> S;
+                [] -> undefined
+            end;
+        S ->
+            S
+    end.
+
+-spec socket_family(map(), port() | undefined) -> inet | inet6 | undefined.
+socket_family(#{socks := Socks}, Sock) ->
+    case [F || {F, S} <- maps:to_list(Socks), S =:= Sock] of
+        [F | _] -> F;
+        [] -> undefined
+    end.
+
+-spec peer_family({term(), term()}) -> inet | inet6.
+peer_family({IP, _Port}) ->
+    peer_family_ip(IP).
+
+-spec peer_family_ip(term()) -> inet | inet6.
+peer_family_ip(IP) when is_tuple(IP), tuple_size(IP) == 4 -> inet;
+peer_family_ip(IP) when is_tuple(IP), tuple_size(IP) == 8 -> inet6;
+peer_family_ip(_) -> inet.
+
+terminate(_Reason, #{socks := Socks}) ->
+    lists:foreach(fun(S) -> catch gen_udp:close(S) end, maps:values(Socks)),
+    ok;
+terminate(_Reason, _) ->
     ok.
 
 %% Replace a dead responder. A `temporary` child is never restarted by the

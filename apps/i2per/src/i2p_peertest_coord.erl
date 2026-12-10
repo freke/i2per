@@ -258,6 +258,7 @@ relay_alice_to_charlie(Pid, Blocks, State) ->
     State3 = flush_pending_msg1(State2),
     case lists:keyfind(peertest, 1, Blocks) of
         {peertest, 1, Code, Flags, _Hash, Ver, Nonce, Ts, Port, Ip, Sig} ->
+            _ = i2p_counters:add(peertest_msg1_received, 1),
             relay_msg1_or_buffer(Pid, Code, Flags, Ver, Nonce, Ts, Port, Ip, Sig, State3);
         _ ->
             State3
@@ -285,6 +286,7 @@ relay_msg1_or_buffer(Pid, Code, Flags, Ver, Nonce, Ts, Port, Ip, Sig, State) ->
                 CharlieSess ->
                     i2p_log:debug({coord_msg1, sent}, []),
                     Msg2 = {peertest, 2, Code, Flags, AliceHash, Ver, Nonce, Ts, Port, Ip, Sig},
+                    _ = i2p_counters:add(peertest_msg2_relayed, 1),
                     i2p_ssu2_conn:send_peertest(CharlieSess, Msg2),
                     State#{pending_msg1 => undefined}
             end
@@ -332,6 +334,7 @@ flush_pending_msg1(State) ->
                 CharlieSess ->
                     i2p_log:debug({coord_msg1, flushed_from_buffer}, []),
                     Msg2 = {peertest, 2, Code, Flags, AliceHash, Ver, Nonce, Ts, Port, Ip, Sig},
+                    _ = i2p_counters:add(peertest_msg2_relayed, 1),
                     i2p_ssu2_conn:send_peertest(CharlieSess, Msg2),
                     State#{pending_msg1 => undefined}
             end;
@@ -365,13 +368,21 @@ relay_charlie_to_alice(Blocks, State = #{charlie_ri := CharlieRI}) ->
         {{peertest, 3, Code, Flags, _Hash, Ver, Nonce, Ts, Port, Ip, Sig}, APid, CRI} when
             is_pid(APid), CRI =/= undefined
         ->
+            _ = i2p_counters:add(peertest_msg3_received, 1),
             i2p_log:debug({coord_msg4, sent}, []),
             i2p_ssu2_conn:send_router_info(Alice, 0, i2p_router_info:to_binary(CRI)),
             Msg4 =
                 {peertest, 4, Code, Flags, i2p_router_info:hash(CRI), Ver, Nonce, Ts, Port, Ip,
                     Sig},
+            _ = i2p_counters:add(peertest_msg4_relayed, 1),
             i2p_ssu2_conn:send_peertest(Alice, Msg4);
         _ ->
+            case lists:keyfind(peertest, 1, Blocks) of
+                {peertest, 3, _, _, _, _, _, _, _, _, _} ->
+                    _ = i2p_counters:add(peertest_msg3_received, 1);
+                _ ->
+                    ok
+            end,
             i2p_log:debug(
                 {coord_msg4, skipped, peek_pt(Blocks), is_pid(Alice), CharlieRI =/= undefined}, []
             ),
@@ -413,13 +424,16 @@ dial_charlie_in_state(State, CharlieOpts, CharlieRI) ->
         Listener ->
             BobLocal = maps:get(bob_local, State),
             BobRIBlock = i2p_router_info:to_binary(maps:get(ri, BobLocal)),
+            _ = i2p_counters:add(charlie_dials_attempted, 1),
             case i2p_ssu2_conn:connect(BobLocal, CharlieOpts, BobRIBlock, Listener) of
                 {ok, CharlieSess, _Keys} ->
+                    _ = i2p_counters:add(charlie_dials_succeeded, 1),
                     erlang:unlink(CharlieSess),
                     State1 = State#{charlie_sess => CharlieSess, charlie_ri => CharlieRI},
                     ok = send_held_alice_ri(CharlieSess, State1),
                     {ok, State1};
                 {error, Reason} ->
+                    _ = i2p_counters:add(charlie_dials_failed, 1),
                     {error, {dial_failed, Reason}}
             end
     end.
@@ -461,6 +475,7 @@ select_charlie(#{hash := OurHash}, AliceHash) ->
         maps:get(peer_test, Opts, false) =:= true,
         maps:get(published, Opts, false) =:= true
     ],
+    _ = i2p_counters:add(charlie_candidates_considered, length(Candidates)),
     case Candidates of
         [] ->
             {error, no_candidate};
@@ -535,6 +550,7 @@ auto_select_charlie(Pid, Code, Flags, Ver, Nonce, Ts, Port, Ip, Sig, AliceHash, 
                             Msg2 =
                                 {peertest, 2, Code, Flags, AliceHash, Ver, Nonce, Ts, Port, Ip,
                                     Sig},
+                            _ = i2p_counters:add(peertest_msg2_relayed, 1),
                             i2p_ssu2_conn:send_peertest(CharlieSess, Msg2),
                             State1#{pending_msg1 => undefined, alice_rate_limits => RL1}
                     end

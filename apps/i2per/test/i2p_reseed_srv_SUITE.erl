@@ -44,10 +44,10 @@
 %% observation rather than guesswork.
 -define(STORE_BUDGET_MS, 10_000).
 
--export([reseed_worker_fills_netdb/1]).
+-export([reseed_worker_fills_netdb/1, reseed_runs_when_netdb_populated/1]).
 
 all() ->
-    [reseed_worker_fills_netdb].
+    [reseed_worker_fills_netdb, reseed_runs_when_netdb_populated].
 
 %% Generous timetrap on purpose: the case's own budget can legitimately reach
 %% 30s (10s waiting for the worker's normal exit, then a 10s poll per
@@ -74,7 +74,7 @@ reseed_worker_fills_netdb(_Config) ->
         static_priv => StaticPriv,
         static_pub => StaticPub,
         iv => IV,
-        seed => Seed,
+        sign_seed => Seed,
         identity => Identity,
         ri => i2p_router_info:build(Identity, erlang:system_time(millisecond), [Addr], Opts, Seed)
     },
@@ -105,6 +105,58 @@ reseed_worker_fills_netdb(_Config) ->
             Ris
         ),
         2 = i2p_netdb_srv:count()
+    after
+        gen_server:stop(Peer),
+        gen_server:stop(NetDb),
+        i2p_ct_helpers:stop_su3_server(Su3Srv)
+    end.
+
+%% The pass runs on every boot: it does not skip when the NetDb already
+%% holds `min_routers` routers, because the fresh fetch is the point of the
+%% ticket (#BPAWEWC) — a steady-state router gets the latest bundle anyway.
+reseed_runs_when_netdb_populated(_Config) ->
+    {StaticPub, StaticPriv} = i2p_crypto:x25519_keygen(),
+    {SignPub, Seed} = i2p_crypto:ed25519_keygen(),
+    Identity = i2p_keys:from_keys(StaticPub, SignPub),
+    IV = crypto:strong_rand_bytes(16),
+    Addr = i2p_router_info:ntcp2_address(<<"127.0.0.1">>, 9150, StaticPub, IV),
+    Opts = #{<<"netId">> => <<"2">>, <<"router.version">> => <<"0.9.74">>},
+    Local = #{
+        static_priv => StaticPriv,
+        static_pub => StaticPub,
+        iv => IV,
+        sign_seed => Seed,
+        identity => Identity,
+        ri => i2p_router_info:build(Identity, erlang:system_time(millisecond), [Addr], Opts, Seed)
+    },
+    SeedRI = remote_ri(4900),
+    Ris = [remote_ri(4800), remote_ri(4801)],
+    {Port, Su3Srv} = i2p_ct_helpers:serve_su3(sign(Ris)),
+    {ok, NetDb} = i2p_netdb_srv:start_link(),
+    {ok, Peer} = i2p_peer:start_link(Local, []),
+    %% Populate the NetDb at the threshold the old skip consulted.
+    added = i2p_netdb_srv:store(SeedRI, erlang:system_time(millisecond)),
+    {ok, Worker} = i2p_reseed_srv:start_link(#{
+        hosts => [url(Port)],
+        trust_extra => #{<<"test-signer">> => element(2, keypair())},
+        min_routers => 1
+    }),
+    MRef = erlang:monitor(process, Worker),
+    T0 = erlang:monotonic_time(millisecond),
+    try
+        receive
+            {'DOWN', MRef, process, Worker, normal} -> ok
+        after 10_000 ->
+            error(worker_lingered)
+        end,
+        %% With the skip gone, the worker's two RIs must land in the NetDb even
+        %% though the threshold was met before it started.
+        lists:foreach(
+            fun(RI) ->
+                {ok, _} = await_stored(i2p_router_info:hash(RI), T0)
+            end,
+            Ris
+        )
     after
         gen_server:stop(Peer),
         gen_server:stop(NetDb),

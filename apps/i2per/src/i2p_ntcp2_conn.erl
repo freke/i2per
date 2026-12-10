@@ -14,8 +14,11 @@ The process is written to let protocol/session failures die:
 - handshake timeout → `exit(timeout)`;
 - protocol violation, MAC failure or malformed frame →
   `exit({protocol_error, Reason})`;
-- socket close or error (`{tcp_closed, _}` / `{tcp_error, _, _}`) → the process
-  dies;
+- a remote TCP close (`{tcp_closed, _}`) ends the process normally, the same way
+  a graceful `f:stop/1` does: a peer going away is not a fault, and a crash report
+  per closing peer would bury the router's logs;
+- a socket error (`{tcp_error, _, _}`), a malformed frame, or a stalled write
+  still dies with its own reason, so real faults stay visible;
 - an unavailable endpoint or a non-published remote address reports
   `connect_failed` to the owner and exits normally, allowing bounded discovery
   to skip that candidate without generating a supervisor crash.
@@ -377,8 +380,8 @@ run_handshake(alice, #{
             %% that previously left no failure at all: the process exits, the
             %% manager sees a DOWN for a peer that never connected, and reports it
             %% as a disconnect. Announced here, where the cause is still known.
-            Owner ! {connect_failed, i2p_router_info:hash(RemoteRI), protocol_error},
-            exit({protocol_error, handshake})
+            Owner ! {connect_failed, i2p_router_info:hash(RemoteRI), {handshake, protocol_error}},
+            exit(normal)
     end;
 run_handshake(bob, #{sock := Sock, local := Local, owner := Owner, handshake_timeout := Timeout}) ->
     ok = inet:setopts(Sock, [{active, false}]),
@@ -488,7 +491,7 @@ data_loop(Owner, Sock, Send, Recv, RemoteHash, IdleRef, KeepaliveRef, InboundRun
                     exit({protocol_error, malformed_frame})
             end;
         {tcp_closed, Sock} ->
-            exit(closed);
+            exit(normal);
         {tcp_error, Sock, Reason} ->
             exit({tcp_error, Reason});
         {stop, From, Ref} ->
@@ -549,7 +552,7 @@ handle_send_batch(Owner, Sock, Send, Recv, RemoteHash, IdleRef, KeepaliveRef, Co
                     exit({protocol_error, malformed_frame})
             end;
         {tcp_closed, Sock} ->
-            exit(closed);
+            exit(normal);
         {tcp_error, Sock, Reason} ->
             exit({tcp_error, Reason});
         {stop, From, Ref} ->
@@ -573,8 +576,6 @@ handle_send_batch(Owner, Sock, Send, Recv, RemoteHash, IdleRef, KeepaliveRef, Co
                 arm_keepalive_timer(),
                 0
             )
-    after 0 ->
-        data_loop(Owner, Sock, Send, Recv, RemoteHash, IdleRef, KeepaliveRef, 0)
     end.
 
 send_payload(Sock, Send, Payload, RemoteHash) ->
@@ -615,14 +616,18 @@ send_payload(Sock, Send, Payload, RemoteHash) ->
 %% be a `peer_disconnected` wearing this fault's name. The manager still does not
 %% repeat the reason — a busy consumer would read the same fact twice.
 %%
-%% `closed` is not a stall and is not matched here: a closed socket raises, and
-%% the loop's own `{tcp_closed, Sock}` clause names a disconnect as a disconnect.
-%% Any other send error is likewise unmodelled, so it crashes the connection
-%% rather than being given a reason `t:send_stalled_reason/0` has not earned.
+%% `closed` is not a stall: `f:gen_tcp:send/2` returns `{error, closed}` when a
+%% write races the loop's `{tcp_closed, Sock}` message. Both spellings mean a
+%% routine peer disconnect, so both end the connection normally rather than
+%% dressing it as a send fault. Any other send error is likewise unmodelled, so
+%% it crashes the connection rather than being given a reason
+%% `t:send_stalled_reason/0` has not earned.
 write_frame(Sock, Wire, RemoteHash) ->
     case gen_tcp:send(Sock, Wire) of
         ok ->
             ok;
+        {error, closed} ->
+            exit(normal);
         {error, timeout} ->
             i2p_events:notify({peer_send_stalled, RemoteHash, socket_blocked}),
             i2p_log:debug(peer_send_stalled, #{peer => RemoteHash, reason => socket_blocked}),

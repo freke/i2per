@@ -90,6 +90,8 @@ GW = i2p_i2np:tunnel_gateway(777, StdMsg),
     db_store/5,
     db_lookup/4,
     db_lookup_via_tunnel/5,
+    db_lookup_ecies/5,
+    db_lookup_ecies_via_tunnel/6,
     db_search_reply/3,
     delivery_status/2,
     garlic/1,
@@ -135,6 +137,7 @@ GW = i2p_i2np:tunnel_gateway(777, StdMsg),
     short_expiration/0,
     db_store/0,
     db_lookup/0,
+    db_lookup_ecies/0,
     db_search_reply/0,
     db_reply/0,
     garlic/0,
@@ -246,6 +249,17 @@ records), `records` (list of 218-byte build/ reply records).
     records := [binary()]
 }.
 
+-doc """
+The ECIES reply encryption (0.9.46+) carried in the DatabaseLookup tail: the
+requester's 32-byte `reply_key` (its ECIES session key, big-endian) and the
+8-byte `reply_tag`. Per the spec these appear only when the request sets the
+ECIESFlag.
+""".
+-type db_lookup_ecies() :: #{
+    reply_key := i2p_crypto:key(),
+    reply_tag := binary()
+}.
+
 -doc "The DatabaseLookup reply delivery/encryption info used by the decoders.".
 -type db_lookup() :: #{
     key := i2p_crypto:hash(),
@@ -255,7 +269,8 @@ records), `records` (list of 218-byte build/ reply records).
     encrypted := boolean(),
     delivery := undefined | #{tunnel_id := 0..16#FFFFFFFF},
     excluded := [i2p_crypto:hash()],
-    reply_encryption := binary()
+    reply_encryption := binary(),
+    ecies_reply := db_lookup_ecies() | undefined
 }.
 
 -doc "The DatabaseLookup type flag bits 3-2 (the lookup kinds).".
@@ -551,7 +566,7 @@ db_lookup(Key, From, LookupType, Excluded) when
     is_list(Excluded),
     length(Excluded) =< ?MAX_EXCLUDED
 ->
-    message(?TYPE_DB_LOOKUP, lookup_body(Key, From, LookupType, none, Excluded));
+    message(?TYPE_DB_LOOKUP, lookup_body(Key, From, LookupType, none, undefined, Excluded));
 db_lookup(_Key, _From, _LookupType, _Excluded) ->
     error(badarg).
 
@@ -588,9 +603,66 @@ db_lookup_via_tunnel(Key, From, LookupType, ReplyTunnelID, Excluded) when
     is_list(Excluded),
     length(Excluded) =< ?MAX_EXCLUDED
 ->
-    message(?TYPE_DB_LOOKUP, lookup_body(Key, From, LookupType, {ok, ReplyTunnelID}, Excluded));
+    message(
+        ?TYPE_DB_LOOKUP,
+        lookup_body(Key, From, LookupType, {ok, ReplyTunnelID}, undefined, Excluded)
+    );
 db_lookup_via_tunnel(_Key, _From, _LookupType, _ReplyTunnelID, _Excluded) ->
     error(badarg).
+
+-doc """
+Build a DatabaseLookup I2NP message (type 2) that asks the responder for an
+ECIES-encrypted reply (0.9.46+).
+
+Input: `Key` — the 32-byte hash to look up (a random key for exploration);
+`From` — our RouterIdentity hash; `LookupType` — one of the `lookup_type_*`
+flags; `Excluded` — hashes the responder must not return in a
+DatabaseSearchReply (up to 512); `EciesReply` — `t:db_lookup_ecies/0`, the
+reply keys the responder is to use.
+
+Output: a complete `t:i2np_message/0` with the direct-reply delivery flag
+cleared, no reply-encryption Flag bit 1 set, and the ECIESFlag (bit 4) with
+the enclosed reply keys.
+""".
+-spec db_lookup_ecies(
+    i2p_crypto:hash(),
+    i2p_crypto:hash(),
+    0..255,
+    [i2p_crypto:hash()],
+    db_lookup_ecies()
+) ->
+    i2np_message().
+db_lookup_ecies(Key, From, LookupType, Excluded, EciesReply) ->
+    message(?TYPE_DB_LOOKUP, lookup_body(Key, From, LookupType, none, EciesReply, Excluded)).
+
+-doc """
+Build a DatabaseLookup I2NP message whose reply is routed into an inbound
+tunnel, asking the responder for an ECIES-encrypted reply (0.9.46+).
+
+Input: `Key` — the 32-byte hash to look up; `From` — our RouterIdentity hash
+(the reply-tunnel gateway); `LookupType` — one of the `lookup_type_*` flags;
+`ReplyTunnelID` — our inbound tunnel's receive ID; `Excluded` — hashes the
+responder must not return; `EciesReply` — `t:db_lookup_ecies/0`, the reply
+keys the responder is to use.
+
+Output: a complete `t:i2np_message/0` with the tunnel-reply flag (bit 0) set,
+the 4-byte tunnel ID placed before the excluded list, and the ECIESFlag (bit
+4) with the enclosed reply keys.
+""".
+-spec db_lookup_ecies_via_tunnel(
+    i2p_crypto:hash(),
+    i2p_crypto:hash(),
+    0..255,
+    0..16#FFFFFFFF,
+    [i2p_crypto:hash()],
+    db_lookup_ecies()
+) ->
+    i2np_message().
+db_lookup_ecies_via_tunnel(Key, From, LookupType, ReplyTunnelID, Excluded, EciesReply) ->
+    message(
+        ?TYPE_DB_LOOKUP,
+        lookup_body(Key, From, LookupType, {ok, ReplyTunnelID}, EciesReply, Excluded)
+    ).
 
 -doc """
 Build a DatabaseSearchReply I2NP message (type 3).
@@ -723,27 +795,50 @@ Output: `{ok, t:db_lookup/0}`, or `error` for a truncated body or an
 overlong excluded-peer list. The lookup type is decoded from flags bits 3-2,
 `encrypted` from bit 1, and any trailing reply-key/tags bytes are preserved
 verbatim in `reply_encryption` (the peer manager does not use encrypted
-replies).
+replies). When the ECIESFlag (bit 4) is set, `ecies_reply` carries the
+enclosed `t:db_lookup_ecies/0`; the flag set with no well-formed tail is an
+error.
 """.
 -spec decode_db_lookup(binary()) -> {ok, db_lookup()} | error.
 decode_db_lookup(<<Key:32/binary, From:32/binary, Flags:8, Rest/binary>>) ->
     case split_lookup_tail(Flags, Rest) of
         {ok, Delivery, Excluded, Encryption} ->
-            {ok, #{
-                key => Key,
-                from => From,
-                flags => Flags,
-                type => lookup_type_name(Flags),
-                encrypted => (Flags band 16#02) =/= 0,
-                delivery => Delivery,
-                excluded => Excluded,
-                reply_encryption => Encryption
-            }};
+            case split_ecies_tail(Flags, Encryption) of
+                {ok, EciesReply} ->
+                    {ok, #{
+                        key => Key,
+                        from => From,
+                        flags => Flags,
+                        type => lookup_type_name(Flags),
+                        encrypted => (Flags band 16#02) =/= 0,
+                        delivery => Delivery,
+                        excluded => Excluded,
+                        reply_encryption => Encryption,
+                        ecies_reply => EciesReply
+                    }};
+                error ->
+                    error
+            end;
         error ->
             error
     end;
 decode_db_lookup(_) ->
     error.
+
+%% split_ecies_tail/2 — parse the 0.9.46 ECIESFlag tail. The tail is required
+%% when the flag is set: `reply_key(32) ‖ tags(1, value 1) ‖ reply_tag(8)`; the
+%% tag count of 1 is enforced (a different value means a different key format
+%% this version does not implement).
+-spec split_ecies_tail(byte(), binary()) -> {ok, db_lookup_ecies() | undefined} | error.
+split_ecies_tail(Flags, Encryption) when Flags band 16#10 =/= 0 ->
+    case Encryption of
+        <<ReplyKey:32/binary, 1:8, ReplyTag:8/binary>> ->
+            {ok, #{reply_key => ReplyKey, reply_tag => ReplyTag}};
+        _ ->
+            error
+    end;
+split_ecies_tail(_Flags, _Encryption) ->
+    {ok, undefined}.
 
 -doc """
 Parse a DatabaseSearchReply body.
@@ -902,16 +997,50 @@ pack_records(Type, Records) ->
             error(badarg)
     end.
 
-%% lookup_body/5 — the DatabaseLookup body shared by both builders: direct
-%% replies omit the tunnel field, tunnel replies set the delivery flag (bit 0)
-%% and place the 4-byte tunnel ID before the excluded list.
-lookup_body(Key, From, LookupType, none, Excluded) ->
-    <<Key/binary, From/binary, LookupType:8, (length(Excluded)):16/big,
-        (iolist_to_binary(Excluded))/binary>>;
-lookup_body(Key, From, LookupType, {ok, ReplyTunnelID}, Excluded) ->
-    Flags = LookupType bor 16#01,
-    <<Key/binary, From/binary, Flags:8, ReplyTunnelID:32/big, (length(Excluded)):16/big,
-        (iolist_to_binary(Excluded))/binary>>.
+%% lookup_body/6 — the DatabaseLookup body shared by all four builders. The
+%% tail order per the spec is: [4-byte tunnel ID when the delivery flag is
+%% set], `size(2) ‖ excluded`, then — when the ECIESFlag is set — the reply
+%% keys: `reply_key(32) ‖ tags(1, value 1) ‖ reply_tag(8)`.
+lookup_body(Key, From, LookupType, Delivery, EciesKeys, Excluded) ->
+    Flags =
+        LookupType bor
+            delivery_bit(Delivery) bor
+            ecies_flag_bit(EciesKeys),
+    DeliveryBin =
+        case Delivery of
+            {ok, ReplyTunnelID} -> <<ReplyTunnelID:32/big>>;
+            none -> <<>>
+        end,
+    EciesBin =
+        case EciesKeys of
+            undefined -> <<>>;
+            _ -> ecies_tail(EciesKeys)
+        end,
+    ExcludedBin = iolist_to_binary(Excluded),
+    <<Key/binary, From/binary, Flags:8, DeliveryBin/binary, (length(Excluded)):16/big,
+        ExcludedBin/binary, EciesBin/binary>>.
+
+%% delivery_bit/1 — the spec's deliveryFlag: bit 0, set when the reply goes to
+%% an inbound tunnel.
+-spec delivery_bit(none | {ok, 0..16#FFFFFFFF}) -> 0 | 16#01.
+delivery_bit({ok, _ReplyTunnelID}) -> 16#01;
+delivery_bit(none) -> 0.
+
+%% ecies_flag_bit/1 — the spec's ECIESFlag: bit 4, set only when an ECIES
+%% reply was requested.
+-spec ecies_flag_bit(db_lookup_ecies() | undefined) -> 0 | 16#10.
+ecies_flag_bit(undefined) -> 0;
+ecies_flag_bit(_EciesKeys) -> 16#10.
+
+%% ecies_tail/1 — the 0.9.46 reply-key tail: `reply_key(32) ‖ tags(1, value 1)
+%% ‖ reply_tag(8)`; the required tag count is 1 (32 + 1 + 8 = 41 bytes).
+-spec ecies_tail(#{reply_key := <<_:256>>, reply_tag := binary()}) -> nonempty_binary().
+ecies_tail(#{reply_key := ReplyKey, reply_tag := ReplyTag}) when
+    is_binary(ReplyKey), byte_size(ReplyKey) =:= 32, is_binary(ReplyTag), byte_size(ReplyTag) =:= 8
+->
+    <<ReplyKey/binary, 1:8, ReplyTag/binary>>;
+ecies_tail(_EciesKeys) ->
+    error(badarg).
 
 %% Encode the DatabaseStore body. A nonzero reply token requires the reply
 %% target tuple; a zero token omits both reply fields.

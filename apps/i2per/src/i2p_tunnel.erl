@@ -34,7 +34,7 @@ Rec = i2p_tunnel:build_request_record(RecvID, NextID, NextHash, #{}),
 
 %% The hop seals its reply into its own slot, layers every other slot
 %% with ChaCha20(reply_key, iv[slot]), and forwards the modified STB
-Records' = i2p_tunnel:apply_build_reply(HopInfo, 0, Records),
+Records' = i2p_tunnel:apply_build_reply(HopInfo, 0, Records, 0),
 
 %% Creator processes the returned OTBRM: strips relay layers, then
 %% AEAD-opens each hop's own record to get the 202-byte reply plaintexts
@@ -61,8 +61,10 @@ Wire = i2p_tunnel:encrypt_layer(Frame0, LayerKeys, IVKey),
 
 -export([
     build_request_record/4,
+    build_options/1,
+    parse_build_options/1,
     process_short_tunnel_build/4,
-    apply_build_reply/3,
+    apply_build_reply/4,
     process_otbrm/2,
     encrypt_layer/3,
     decrypt_layer/3,
@@ -106,6 +108,9 @@ from the `SMTunnelLayerKey` HKDF; the reply-sealing keys (`reply_key`,
     iv_key := i2p_crypto:key(),
     reply_key := i2p_crypto:key(),
     noise_h := i2p_crypto:hash(),
+    %% Request build options (Prop168 `m`/`r`/`l`, `b` comes back in the
+    %% reply record): empty `#{}` when the hop did not send any.
+    request_options => i2p_router_info:mapping(),
     %% Endpoint-role records only: ExistingSession (RGarlic) wrap material
     %% for the outbound build reply this hop assembles and delivers.
     rgarlic_key => i2p_crypto:key() | undefined,
@@ -180,7 +185,7 @@ Output: the 154-byte plaintext record.
     0..16#FFFFFFFF,
     0..16#FFFFFFFF,
     i2p_crypto:hash(),
-    #{gateway => boolean(), endpoint => boolean(), options => binary()}
+    #{gateway => boolean(), endpoint => boolean(), options => binary(), msg_id => binary()}
 ) -> binary().
 build_request_record(RecvTunnelID, NextTunnelID, NextRouterHash, Opts) when
     byte_size(NextRouterHash) =:= 32
@@ -198,7 +203,12 @@ build_request_record(RecvTunnelID, NextTunnelID, NextRouterHash, Opts) when
                 false -> 0
             end,
     RequestTime = (erlang:system_time(second) div 60) band 16#FFFFFFFF,
-    MsgID = crypto:strong_rand_bytes(4),
+    MsgID =
+        case maps:get(msg_id, Opts, undefined) of
+            undefined -> crypto:strong_rand_bytes(4);
+            <<_:32>> = M -> M;
+            M when is_integer(M) -> <<M:32/big>>
+        end,
     <<RecvTunnelID:32/big, NextTunnelID:32/big, NextRouterHash/binary, Flag0:8, 0:16, 0:8,
         RequestTime:32/big, 600:32/big, MsgID/binary, Options/binary,
         (options_padding(byte_size(Options)))/binary>>.
@@ -249,14 +259,19 @@ endpoint (assembling the OTBRM) use this same transformation before sending.
 
 Input: `HopInfo` — our config from `f:process_short_tunnel_build/4`;
 `RetCode` — 0 for accepted, 30 for rejected (e.g. bandwidth);
-`Records` — the incoming 218-byte encrypted records.
+`Records` — the incoming 218-byte encrypted records; `AvailableBw` — the
+bandwidth (KBps) this hop can offer for the new tunnel, the Prop168 `b` value
+in the reply record when the request specified `m` or `r`.
 Output: the transformed record list ready to forward.
 """.
--spec apply_build_reply(hop_info(), 0..255, [binary()]) -> [binary()].
+-spec apply_build_reply(hop_info(), 0..255, [binary()], non_neg_integer()) -> [binary()].
 apply_build_reply(
-    #{record_index := Idx, reply_key := RK, noise_h := Hf}, RetCode, Records
+    #{record_index := Idx, reply_key := RK, noise_h := Hf} = HopInfo, RetCode, Records, AvailableBw
 ) ->
-    OwnPlain = <<16#00, 16#00, (crypto:strong_rand_bytes(199))/binary, RetCode:8>>,
+    OwnPlain =
+        reply_own_plain(
+            maps:get(request_options, HopInfo, #{}), AvailableBw, RetCode
+        ),
     {RevRecs, _} =
         lists:foldl(
             fun(Rec, {Acc, J}) ->
@@ -271,6 +286,50 @@ apply_build_reply(
             Records
         ),
     lists:reverse(RevRecs).
+
+%% reply_own_plain/3 — the hop's own reply-record plaintext (202 bytes): the
+%% build-reply options Mapping at offset 0, random padding, and the ret code
+%% at offset 201.
+-spec reply_own_plain(i2p_router_info:mapping(), non_neg_integer(), 0..255) -> binary().
+reply_own_plain(ReqOpts, AvailableBw, RetCode) ->
+    Mapping = bandwidth_reply_mapping(ReqOpts, AvailableBw),
+    Padding = max(0, 201 - byte_size(Mapping)),
+    <<Mapping/binary, (crypto:strong_rand_bytes(Padding))/binary, RetCode:8>>.
+
+%% bandwidth_reply_mapping/2 — the Prop168 `b` reply option ("bandwidth
+%% available for this tunnel", a KBps decimal string), or an empty Mapping
+%% when the request did not specify `m` or `r` ("The participating router
+%% should include this if either 'm' or 'r' was specified"). When the request
+%% also carried the limit `l` (a ceiling on the bandwidth the tunnel may
+%% draw, "only to IBGW"), the offered figure is capped at it.
+-spec bandwidth_reply_mapping(i2p_router_info:mapping(), non_neg_integer()) -> binary().
+bandwidth_reply_mapping(ReqOpts, AvailableBw) ->
+    case maps:get(<<"m">>, ReqOpts, maps:get(<<"r">>, ReqOpts, undefined)) of
+        undefined ->
+            <<0:16>>;
+        _ ->
+            Bw =
+                case bandwidth_limit(maps:get(<<"l">>, ReqOpts, undefined)) of
+                    undefined -> AvailableBw;
+                    Limit -> min(AvailableBw, Limit)
+                end,
+            i2p_router_info:encode_mapping(#{<<"b">> => integer_to_binary(Bw)})
+    end.
+
+%% bandwidth_limit/1 — the request's Prop168 `l` as a non_neg_integer, or
+%% `undefined` when the request carried no well-formed limit (a malformed
+%% one means the gateway ignores the limit rather than the reply). External
+%% input, so the one justified try/catch.
+-spec bandwidth_limit(term()) -> non_neg_integer() | undefined.
+bandwidth_limit(Limit) when is_binary(Limit) ->
+    try binary_to_integer(Limit) of
+        L when is_integer(L), L >= 0 -> L;
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end;
+bandwidth_limit(_) ->
+    undefined.
 
 -doc """
 Process an OTBRM reply message (creator side).
@@ -513,7 +572,10 @@ gateway(TunnelID, DeliveryType, Target, Msg, State) ->
         DeliveryType, Target, Remaining, FragNum, MsgID
     ),
     IV = crypto:strong_rand_bytes(16),
-    Checksum = checksum(PayloadBody, IV),
+    %% The checksum covers the fragment bytes only (after the 0x00 delimiter),
+    %% as i2pd does: SHA256(fragments || IV)[0..3].
+    {_, Fragments} = split_delimiter(PayloadBody),
+    Checksum = checksum(Fragments, IV),
     EncPayload = <<Checksum/binary, PayloadBody/binary>>,
     {ok, <<TunnelID:32/big, IV/binary, EncPayload/binary>>, State1#{
         fragment_num => FragNum + 1, msg_id => MsgID1
@@ -583,17 +645,24 @@ parse_tunnel_data(Payload, IV, FragMap) when
     byte_size(IV) =:= 16
 ->
     <<Cksum:4/binary, Rest/binary>> = Payload,
-    %% Stays a case: Cksum is already bound, so this branch is an equality
-    %% test — a head clause here would silently rebind it instead.
-    case checksum(Rest, IV) of
-        Cksum ->
-            case parse_fragments(Rest, FragMap, []) of
-                {ok, Fragments, FragMap1} ->
-                    {ok, Fragments, FragMap1};
-                error ->
+    %% The checksum covers the fragment bytes only (after the 0x00 delimiter),
+    %% as i2pd does: SHA256(fragments || IV)[0..3].
+    case split_delimiter(Rest) of
+        {_, Fragments0} ->
+            %% Stays a case: Cksum is already bound, so this branch is an
+            %% equality test — a head clause here would silently rebind it.
+            case checksum(Fragments0, IV) of
+                Cksum ->
+                    case parse_delivery_instructions(Fragments0, FragMap, []) of
+                        {ok, Fragments, FragMap1} ->
+                            {ok, Fragments, FragMap1};
+                        error ->
+                            error
+                    end;
+                _ ->
                     error
             end;
-        _ ->
+        error ->
             error
     end;
 parse_tunnel_data(_, _, _) ->
@@ -625,7 +694,7 @@ aes_ecb_decrypt(Key, <<Block:16/binary>>) ->
 %% encryption type, and a transit record whose next hop is our own hash.
 decode_record(Plain, Ck1, Index, Hf, OurIdHash) ->
     <<RecvID:32/big, NextID:32/big, NextHash:32/binary, Flag:8, _MoreFlags:16, EncType:8,
-        _ReqTime:32, _ReqExp:32, _MsgID:32/binary, _Rest/binary>> = Plain,
+        _ReqTime:32, _ReqExp:32, SendMsgID:4/binary, Rest/binary>> = Plain,
     IsGW = (Flag band 16#80) =/= 0,
     IsEP = (Flag band 16#40) =/= 0,
     case {EncType =:= 0, IsEP orelse NextHash =/= OurIdHash} of
@@ -644,6 +713,7 @@ decode_record(Plain, Ck1, Index, Hf, OurIdHash) ->
                 record_index => Index,
                 recv_tunnel_id => RecvID,
                 next_tunnel_id => NextID,
+                send_msg_id => SendMsgID,
                 next_hash => NextHash,
                 layer_enc_type => EncType,
                 is_gateway => IsGW,
@@ -652,11 +722,89 @@ decode_record(Plain, Ck1, Index, Hf, OurIdHash) ->
                 reply_key => maps:get(reply_key, Keys),
                 noise_h => Hf,
                 rgarlic_key => maps:get(rgarlic_key, Keys, undefined),
-                rgarlic_tag => maps:get(rgarlic_tag, Keys, undefined)
+                rgarlic_tag => maps:get(rgarlic_tag, Keys, undefined),
+                request_options => parse_build_options(Rest)
             }};
         _ ->
             error
     end.
+
+%%%%%%% %%% Build Options (Prop168) %%%%%%%
+
+%% build_options/1 — the Prop168 creator-side build-options Mapping, in the
+%% wire form `i2p_tunnel:build_request_record/4`'s `options` field wants.
+%%
+%% Input: `#{m := MB, r := RB}` or `#{m := MB, r := RB, l := LB}` — the
+%% creator's demand: `m` the minimum bandwidth (KBps), `r` the requested,
+%% `l` the limit the tunnel must not exceed ("only to IBGW" — the gateway
+%% record the options travel on). The constraint `m <= r <= l` holds in the
+%% output: `r` is clamped into range and `m > l` is an error, because no
+%% output could satisfy the constraint.
+-spec build_options(
+    #{m := non_neg_integer(), r := non_neg_integer()}
+    | #{
+        m := non_neg_integer(), r := non_neg_integer(), l := non_neg_integer()
+    }
+) -> binary().
+build_options(Opts) ->
+    M = build_options_value(maps:get(m, Opts)),
+    R = build_options_value(maps:get(r, Opts)),
+    Map =
+        case maps:find(l, Opts) of
+            {ok, RawL} ->
+                L = build_options_value(RawL),
+                case M > L of
+                    true ->
+                        error(badarg);
+                    false ->
+                        #{
+                            <<"m">> => integer_to_binary(M),
+                            <<"r">> => integer_to_binary(max(M, min(R, L))),
+                            <<"l">> => integer_to_binary(L)
+                        }
+                end;
+            error ->
+                #{<<"m">> => integer_to_binary(M), <<"r">> => integer_to_binary(max(M, R))}
+        end,
+    i2p_router_info:encode_mapping(Map).
+
+%% build_options_value/1 — a demand figure as a non_neg_integer, or
+%% `error(badarg)` on anything else.
+-spec build_options_value(non_neg_integer()) -> non_neg_integer().
+build_options_value(V) when is_integer(V), V >= 0 -> V;
+build_options_value(_) -> error(badarg).
+
+-doc """
+The Mapping of build options at offset 56 of a request-record plaintext
+(the Mapping starts right after the 4-byte SendMsgID).
+
+Input: `Bin` — the remainder of the 154-byte plaintext after the SendMsgID.
+Output: `i2p_router_info:mapping()` — the parsed `k=v;` pairs, or `badarg`
+when the leading `Size ‖ pairs` prefix is missing or malformed (the
+remainder after the Mapping is random padding, so only the size-prefixed
+pairs are trusted).
+""".
+-spec parse_build_options(<<_:16, _:_*8>>) -> i2p_router_info:mapping().
+parse_build_options(<<MapSize:16/big, Pairs:MapSize/binary, _Pad/binary>>) when MapSize =< 98 ->
+    parse_build_options_entries(Pairs, #{});
+parse_build_options(_) ->
+    error(badarg).
+
+%% parse_build_options_entries/2 — the `k=v;` pair list of a build-options
+%% Mapping. The mapping is `KeyLen ‖ key ‖ $= ‖ ValLen ‖ value ‖ $;` per pair
+%% (see `m:i2p_router_info:encode_mapping_pair/2`); the values are decimal
+%% strings (m/r/l/b are bandwidths in KBps).
+-spec parse_build_options_entries(binary(), i2p_router_info:mapping()) ->
+    i2p_router_info:mapping().
+parse_build_options_entries(<<>>, Acc) ->
+    Acc;
+parse_build_options_entries(
+    <<KeyLen:8, Key:KeyLen/binary, $=, ValLen:8, Val:ValLen/binary, $;, Rest/binary>>,
+    Acc
+) ->
+    parse_build_options_entries(Rest, Acc#{Key => Val});
+parse_build_options_entries(_, _) ->
+    error(badarg).
 
 %% strip_relay_layers/2 — peel each slot's surviving relay layers. Slot J
 %% carries the reply keys of hops J+1 .. N-1 (hops after it); earlier hops'
@@ -782,19 +930,13 @@ fragment_header(router, _Hash, FragNum, false, _IsFrag, MsgID) when FragNum > 0 
 %% parse_fragments/3 — parse the delivery instructions and fragments from the
 %% payload body (after checksum). Scans for the 0x00 delimiter, then parses
 %% one or more delivery instructions.
-parse_fragments(Payload, FragMap, Acc) ->
-    case scan_delimiter(Payload) of
-        {ok, Instructions} ->
-            parse_delivery_instructions(Instructions, FragMap, Acc);
-        error ->
-            error
+%% split_delimiter/1 — split the payload at the first 0x00 byte: returns the
+%% padding before it and the fragment bytes after it.
+split_delimiter(Bin) ->
+    case binary:split(Bin, <<0>>) of
+        [Padding, Fragments] -> {Padding, Fragments};
+        _ -> error
     end.
-
-%% scan_delimiter/1 — find the first 0x00 byte in the payload (the delimiter
-%% between nonzero padding and the instructions).
-scan_delimiter(<<>>) -> error;
-scan_delimiter(<<0:8, Rest/binary>>) -> {ok, Rest};
-scan_delimiter(<<_:8, Rest/binary>>) -> scan_delimiter(Rest).
 
 %% parse_delivery_instructions/3 — parse one or more fragments from the
 %% instructions portion (after the 0x00 delimiter).

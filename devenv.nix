@@ -9,7 +9,7 @@
   # devenv, and a NIF built against a different OTP's headers than the one
   # that loads it is exactly the mismatch this file exists to prevent.
   languages.rust.enable = true;
-  packages = [ pkgs.just pkgs.jujutsu pkgs.git pkgs.erlfmt pkgs.erlang-language-platform pkgs.gh ];
+  packages = [ pkgs.just pkgs.jujutsu pkgs.git pkgs.erlfmt pkgs.erlang-language-platform pkgs.gh pkgs.nodejs pkgs.pnpm ];
 
   # No `enterShell` hook. The `gh` OSC 11 workaround used to live here, as a
   # shell function exported with `export -f`, and it does not survive direnv:

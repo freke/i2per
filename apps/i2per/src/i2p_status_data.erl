@@ -56,7 +56,11 @@ job, by sampling twice and subtracting. Nothing here computes one.
 %% sessions (session count, average RTT in ms, total congestion window), so
 %% the read API surfaces the congestion control #RC68AGE added rather than
 %% leaving it process-local. Additive only.
--define(VIEW_VERSION, 6).
+%% 6 added `transports` — the status of every transport this router knows about
+%% (NTCP2 and SSU2): configured, serving, address, live count against its cap,
+%% plus SSU2's dial preference and measured reachability. `f:i2p_transport:status/0`
+%% is the source. Additive only.
+-define(VIEW_VERSION, 7).
 
 %% `underspecs` is off for the read API's two functions, deliberately, and this
 %% is the one place in the tree where that is the right call.
@@ -149,6 +153,11 @@ reason the two are separate.
             rtt_ms := non_neg_integer(),
             cwnd := non_neg_integer()
         },
+        %% The status of every transport this router knows about: whether it is
+        %% configured, whether a listener is bound, where it binds, the live
+        %% count against its cap, and (SSU2 only) the dial preference and
+        %% measured reachability. See `m:i2p_transport:status/0`.
+        transports := #{ntcp2 := map(), ssu2 := map()},
         %% The measured reachability per family: the latest concluded test's
         %% ladder rung and, when the chain broke, the typed reason. The coarse
         %% verdict smooths this with hysteresis; this is the raw measurement.
@@ -198,6 +207,7 @@ view() ->
         sam_sessions => [Hash || {Hash, _Pid, _Priv} <- i2p_sam_sup:client_sessions()],
         ssu2_preferred => i2p_identity:ssu2_preferred(),
         ssu2 => i2p_ssu2_sup:rtt_summary(),
+        transports => i2p_transport:status(),
         reachability_detail => i2p_ssu2_reachability:detail(),
         gauges => i2p_counters:gauges()
     }.
@@ -248,7 +258,11 @@ sensitive_tunnel_keys() ->
         reply_key,
         rgarlic_key,
         rgarlic_tag,
-        gw_state
+        gw_state,
+        %% Internal build bookkeeping: a `reference()` the JSON encoder refuses
+        %% and no client can use. It reached `/status.json` once the dev run
+        %% configured a tunnel pool and left a build pending.
+        timer_ref
     ].
 
 -doc """
@@ -274,6 +288,7 @@ view_keys() ->
         sessions,
         ssu2,
         ssu2_preferred,
+        transports,
         tunnels,
         uptime_ms,
         version

@@ -154,11 +154,16 @@ offline_snapshot(_Config) ->
     #{<<"online">> := false} = json:decode(Body).
 
 offline_page(_Config) ->
-    Port = start_status(),
-    {Status, CT, Body} = http_get(Port, "/"),
-    ?assertEqual(503, Status),
-    ?assert(lists:prefix("text/html", CT)),
-    ?assertNotEqual(nomatch, binary:match(Body, <<"router offline">>)).
+    case i2per_status_listener:page_built() of
+        false ->
+            {skip, "status web app not built (pnpm/node absent)"};
+        true ->
+            Port = start_status(),
+            {Status, CT, Body} = http_get(Port, "/"),
+            ?assertEqual(200, Status),
+            ?assert(lists:prefix("text/html", CT)),
+            ?assertNotEqual(nomatch, binary:match(Body, <<"<div id=\"app\"">>))
+    end.
 
 %%% %%%%% %%% A live router on this node %%%%% %%%
 
@@ -281,7 +286,7 @@ listener_is_restarted_after_dying(_Config) ->
     %% port stayed closed and httpc returned `{error, econnrefused}` — which the
     %% listener's own request path raises on, so this assertion is the regression.
     ?assertEqual(503, status(Port, "/status.json")),
-    ?assertEqual(503, status(Port, "/")).
+    assert_page(Port).
 
 %% The snapshot server is what the listener asks for data, so while it is gone the
 %% endpoints must answer 503 rather than crash into a 500. This is the state the
@@ -294,7 +299,7 @@ endpoints_answer_503_while_snapshot_server_is_down(_Config) ->
     ok = i2p_ct_helpers:await(
         fun() -> status(Port, "/status.json") =:= 503 end, 10000
     ),
-    ?assertEqual(503, status(Port, "/")).
+    assert_page(Port).
 
 %% And the server comes back on its own, being `permanent`.
 snapshot_server_is_restarted_after_dying(_Config) ->
@@ -322,6 +327,16 @@ start_status() ->
 status(Port, Path) ->
     {Status, _CT, _Body} = http_get(Port, Path),
     Status.
+
+%% The Svelte page at "/" is a build artifact, absent in the OTP-compat job
+%% (no pnpm/node -- see `scripts/build-i2per-status-web.sh`). Where it exists it
+%% must be served with 200; where it does not, say so rather than fail on a file
+%% that was never built. `offline_page` skips outright for the same reason.
+assert_page(Port) ->
+    case i2per_status_listener:page_built() of
+        true -> ?assertEqual(200, status(Port, "/"));
+        false -> ct:pal("status web app not built; GET / not asserted")
+    end.
 
 http_get(Port, Path) ->
     Url = "http://127.0.0.1:" ++ integer_to_list(Port) ++ Path,

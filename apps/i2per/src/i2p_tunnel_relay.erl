@@ -61,6 +61,27 @@ ok = i2p_tunnel_relay:send_tunnel_data(FirstHopHash, Frame).
 -define(REPLY_RET_OFFSET, 201).
 -define(TRANSIT_FRAME_BYTES, 1028).
 
+%% Dialyzer's success typing for `m:i2p_tunnel:process_short_tunnel_build/4`
+%% is `error` only, so it reports the accepted-record path and everything it
+%% calls as unreachable. That path runs in production (transit STBs are
+%% processed in the soak suite and in live runs), so this is an inference
+%% false positive, not dead code. Suppressed per function so an unrelated dead
+%% function still reports.
+-dialyzer(
+    {nowarn_function, [
+        handle_stb/2,
+        seal_and_forward/4,
+        forward_stb/4,
+        deliver_otbrm/4,
+        decide_ret/2,
+        reachable/0,
+        accept_and_pace/1,
+        recv_tunnel_id/1,
+        maybe_deny/2,
+        pace_build/1
+    ]}
+).
+
 %%%%%%% %%% Public API %%%%%%%
 
 -doc """
@@ -89,10 +110,14 @@ handle_routed_i2np(_ConnPid, _PeerHash, #{type := 19} = Msg, State) ->
 handle_routed_i2np(ConnPid, PeerHash, #{type := 11, body := GarlicBody}, State) ->
     case unwrap_garlic_cloves(GarlicBody, State) of
         {ok, Cloves, State1} ->
+            i2p_log:debug(garlic_unwrapped, #{clove_count => length(Cloves), from => PeerHash}),
             dispatch_garlic_cloves(ConnPid, PeerHash, Cloves, State1);
         error ->
             %% Direct-delivery garlic we cannot open may still be an
             %% end-to-end client payload addressed to a SAM destination.
+            i2p_log:debug(garlic_unwrap_failed, #{
+                from => PeerHash, body_bytes => byte_size(GarlicBody)
+            }),
             try_stream_delivery(GarlicBody),
             State
     end;
@@ -159,7 +184,10 @@ one would let a reason be invented that no path can produce.
     | duplicate_receive_id
     %% The `tunnel_build_rate` token bucket is drained, so acceptance is being
     %% paced rather than refused on the merits.
-    | build_budget_drained.
+    | build_budget_drained
+    %% This router is not reachable: peers cannot dial it, so it cannot serve as
+    %% a transit hop. Acceptance resumes once reachability is restored.
+    | not_reachable.
 
 -doc """
 What became of a responder's store on its way into the NetDb, with the reason
@@ -194,11 +222,20 @@ handle_stb(Msg, #{local := Local} = State) ->
                 )
             of
                 error ->
+                    i2p_log:debug(stb_process_failed, #{
+                        our_hash => OurHash, records => length(Records)
+                    }),
                     State;
                 {ok, HopInfo} ->
+                    i2p_log:debug(stb_processed, #{
+                        our_hash => OurHash,
+                        next => maps:get(next_hash, HopInfo, none),
+                        is_end => maps:get(is_end, HopInfo, false)
+                    }),
                     seal_and_forward(Msg, HopInfo, Records, State)
             end;
         error ->
+            i2p_log:debug(stb_decode_failed, #{}),
             State
     end.
 
@@ -217,7 +254,14 @@ seal_and_forward(Msg, HopInfo, Records, State) ->
     %% transit participation that left no trace at all. One event per denied
     %% record, so one per build request — never per relayed frame.
     maybe_deny(recv_tunnel_id(HopInfo), Denied),
-    Records1 = i2p_tunnel:apply_build_reply(HopInfo, Ret, Records),
+    %% The Prop168 `b` figure is the transit relay cap
+    %% (`transit_bandwidth_kbps`), the available bandwidth v1 reports.
+    AvailableBw =
+        case application:get_env(i2per, transit_bandwidth_kbps) of
+            {ok, V} when is_integer(V), V > 0 -> V;
+            _ -> 0
+        end,
+    Records1 = i2p_tunnel:apply_build_reply(HopInfo, Ret, Records, AvailableBw),
     State3 =
         case Ret of
             0 ->
@@ -242,7 +286,9 @@ seal_and_forward(Msg, HopInfo, Records, State) ->
 forward_stb(Msg, HopInfo, Records1, State) ->
     Num = length(Records1),
     ForwardMsg = Msg#{
-        body := <<Num:8, (iolist_to_binary(Records1))/binary>>
+        body := <<Num:8, (iolist_to_binary(Records1))/binary>>,
+        msg_id => maps:get(send_msg_id, HopInfo, maps:get(msg_id, Msg)),
+        expiration => maps:get(expiration, Msg, erlang:system_time(second) + 60)
     },
     NextHash = maps:get(next_hash, HopInfo),
     %% Same reasoning as `f:send_tunnel_data/2`: only the existence check is
@@ -254,6 +300,7 @@ forward_stb(Msg, HopInfo, Records1, State) ->
         false ->
             %% Cannot route onward; the build reply dies here and the
             %% creator will time out. Nothing to clean up.
+            i2p_log:debug(forward_stb_drop_no_route, #{next_hash => NextHash}),
             ok
     end,
     State.
@@ -267,7 +314,7 @@ forward_stb(Msg, HopInfo, Records1, State) ->
     i2p_tunnel_srv:tunnel_srv_state().
 deliver_otbrm(Msg, HopInfo, Records1, State) ->
     Num = length(Records1),
-    MsgID = maps:get(msg_id, Msg, i2p_i2np:fresh_msg_id()),
+    MsgID = maps:get(send_msg_id, HopInfo, maps:get(msg_id, Msg, i2p_i2np:fresh_msg_id())),
     Body = <<Num:8, (iolist_to_binary(Records1))/binary>>,
     OTBRM = #{
         type => 26,
@@ -323,11 +370,36 @@ decide_ret(#{recv_tunnel_id := RecvID}, #{transit := Transit} = State) ->
         true ->
             {30, duplicate_receive_id, State};
         false ->
-            case map_size(Transit) >= MaxTransit of
-                true -> {30, capacity, State};
-                false -> accept_and_pace(State)
+            case reachable() of
+                false ->
+                    {30, not_reachable, State};
+                true ->
+                    case map_size(Transit) >= MaxTransit of
+                        true -> {30, capacity, State};
+                        false -> accept_and_pace(State)
+                    end
             end
     end.
+
+%% reachable/0 — whether this router can be dialed by peers, i.e. whether it
+%% advertises the `R` (reachable) capability. A firewalled router cannot serve
+%% as a transit hop, so build requests are refused until reachability is
+%% restored. Mirrors `m:i2p_identity:local_caps/0`'s `R` rule without forcing
+%% a dependency on that module (and without its `ntcp2_published/0` default of
+%% `true` being lost).
+-spec reachable() -> boolean().
+reachable() ->
+    Ntcp2Published =
+        case application:get_env(i2per, ntcp2_published) of
+            {ok, false} -> false;
+            _ -> true
+        end,
+    MeasuredFirewalled =
+        case application:get_env(i2per, measured_reachability) of
+            {ok, firewalled} -> true;
+            _ -> false
+        end,
+    Ntcp2Published andalso not MeasuredFirewalled.
 
 %% accept_and_pace/1 — the record is acceptable on the merits, so the only thing
 %% left is whether the build-pacing budget allows another acceptance.
@@ -521,6 +593,21 @@ dispatch_local_message(StdMsg, State) ->
     case i2p_i2np:decode_std(StdMsg) of
         {ok, #{type := 11, body := GarlicBody}} ->
             dispatch_inbound_garlic(GarlicBody, State);
+        {ok, #{type := 26} = Msg} ->
+            %% A ShortTunnelBuildReply for one of our outbound builds arrived
+            %% through an inbound reply tunnel (type 26 is eI2NPShortTunnelBuildReply).
+            i2p_tunnel_build:handle_otbrm(Msg, State);
+        {ok, #{type := 25, msg_id := MsgID} = Msg} ->
+            %% A returning ShortTunnelBuild for our inbound build, or a transit
+            %% build forwarded to us over a tunnel.
+            case is_map_key(MsgID, map_get(pending_in, State)) of
+                true -> i2p_tunnel_build:handle_returned_stb(Msg, State);
+                false -> handle_stb(Msg, State)
+            end;
+        {ok, #{type := 10} = Msg} ->
+            %% A DeliveryStatus for us: a 0.9.68 tunnel-test receipt when it
+            %% matches an outstanding test (see `m:i2p_tunnel_srv`).
+            notify_tunnel_test_ok(maps:get(msg_id, Msg), State);
         {ok, #{type := T} = Msg} when T =:= 1; T =:= 3 ->
             %% End of the lookup flow: a responder pushed its DatabaseStore
             %% or DatabaseSearchReply into our inbound tunnel as a bare message.
@@ -551,6 +638,25 @@ dispatch_local_message(StdMsg, State) ->
         {ok, _Other} ->
             State;
         error ->
+            State
+    end.
+
+%% notify_tunnel_test_ok/2 — hand a DeliveryStatus receipt to the tunnel
+%% manager: `gen_server:cast(i2p_tunnel_srv, {tunnel_test_ok, MsgID})` for a
+%% 0.9.68 test this router sent through one of its outbound tunnels. The
+%% tunnel manager is the optional owner of outstanding tests; standalone
+%% tunnel servers run without it.
+-spec notify_tunnel_test_ok(i2p_i2np:message_id(), i2p_tunnel_srv:tunnel_srv_state()) ->
+    i2p_tunnel_srv:tunnel_srv_state().
+notify_tunnel_test_ok(MsgID, State) ->
+    case whereis(i2p_tunnel_srv) of
+        undefined ->
+            State;
+        Pid ->
+            %% A cast, not a raw send: gen_server delivers raw sends to
+            %% `handle_info`, and the manager's receipt handler for this
+            %% message is `handle_cast({tunnel_test_ok, MsgID})`.
+            gen_server:cast(Pid, {tunnel_test_ok, MsgID}),
             State
     end.
 

@@ -56,7 +56,7 @@ applied only by `ntcp2_connector/1`. Static keys and IVs are checked for length
 ```erlang
 %% Build and sign a RouterInfo for a published NTCP2 address.
 Addr = i2p_router_info:ntcp2_address(<<"192.0.2.1">>, 4668, StaticPub, IV),
-Opts = #{<<"netId">> => <<"2">>, <<"router.version">> => <<"0.9.74">>},
+Opts = #{<<"netId">> => <<"2">>, <<"router.version">> => <<"0.9.66">>},
 RI = i2p_router_info:build(Identity, NowMs, [Addr], Opts, SigningSeed),
 Bin = i2p_router_info:to_binary(RI),
 {ok, RI} = i2p_router_info:parse(Bin),                  %% re-verify signature

@@ -54,7 +54,11 @@ must actually be reachable for remote peers to appear.
     port := inet:port_number(),
     live => boolean(),
     host => binary(),
-    reseed => term()
+    listen_host => binary(),
+    ssu2 => term(),
+    tunnel_pool => map(),
+    reseed => term(),
+    profile => firewalled | reachable | published_private
 }.
 
 -doc """
@@ -75,9 +79,13 @@ Boot a throwaway router and leave it running.
 
 Input: `Opts` — `data_dir` (temp identity dir, **required**), `port` (local NTCP2
 port, **required**), `live` (reseed the real network when `true`; see the module
-doc for the hermetic default), `host` (listening address, default
-`<<"127.0.0.1">>`), `reseed`, `discovery_kick_ms`, `window_ms` (unused here; see
-the note on `t:opts/0` for why it is required anyway).
+doc for the hermetic default), `host` (published address, default
+`<<"127.0.0.1">>`), `listen_host` (bind address, default `<<"127.0.0.1">>`),
+`ssu2` (the UDP transport setting, e.g. `prefer_udp`; absent keeps the router
+default), `tunnel_pool` (a pool targets map; absent keeps the router default,
+which builds no tunnels without client demand), `reseed`, `discovery_kick_ms`,
+`window_ms` (unused here; see the note on `t:opts/0` for why it is required
+anyway).
 Output: `ok`.
 
 **Extracted from `f:report/1` so the soak does not repeat it.** The twelve
@@ -92,9 +100,14 @@ boot(Opts) ->
     Port = maps:get(port, Opts),
     Host = maps:get(host, Opts, <<"127.0.0.1">>),
     Live = maps:get(live, Opts, false),
+    Profile = maps:get(profile, Opts, firewalled),
+    Reachable = (Profile =:= reachable),
+    PublishedPrivate = (Profile =:= published_private),
     {ok, Id} = i2p_identity:ensure_identity(Dir),
     _ = application:load(i2per),
-    ok = application:set_env(i2per, ntcp2_published, Live =:= false),
+    ok = application:set_env(
+        i2per, ntcp2_published, (not Live) orelse Reachable orelse PublishedPrivate
+    ),
     Local = i2p_identity:build_local(Id, Host, Port, maps:get(sign_seed, Id)),
     Reseed =
         case Live of
@@ -110,7 +123,15 @@ boot(Opts) ->
     ok = application:set_env(i2per, seeds, Seeds),
     ok = application:set_env(i2per, host, Host),
     ok = application:set_env(i2per, port, Port),
-    ok = application:set_env(i2per, allow_private_host, true),
+    ok = set_optional_env(listen_host, Opts),
+    ok = set_optional_env(ssu2, Opts),
+    ok = set_optional_env(tunnel_pool, Opts),
+    AllowPrivate =
+        case Live of
+            false -> true;
+            true -> not Reachable
+        end,
+    ok = application:set_env(i2per, allow_private_host, AllowPrivate),
     ok = application:set_env(i2per, reseed, Reseed),
     ok = application:set_env(i2per, live_network, Live),
     ok =
@@ -126,6 +147,16 @@ boot(Opts) ->
         end,
     {ok, _} = application:ensure_all_started(i2per),
     ok.
+
+%% Set one app env only when the caller supplied it, so a smoke that does not
+%% mention a key keeps the router's own default instead of overriding it with
+%% a harness guess.
+-spec set_optional_env(atom(), opts()) -> ok.
+set_optional_env(Key, Opts) ->
+    case maps:find(Key, Opts) of
+        {ok, Value} -> application:set_env(i2per, Key, Value);
+        error -> ok
+    end.
 
 -doc """
 Stop a router booted by `f:boot/1`.
@@ -155,6 +186,7 @@ Output: the smoke report as a JSON map, one field per observable.
 report(Opts) ->
     WindowMs = maps:get(window_ms, Opts),
     Live = maps:get(live, Opts, false),
+    Profile = maps:get(profile, Opts, firewalled),
     ok = boot(Opts),
     try
         ok = await_reseed(Live),
@@ -165,13 +197,60 @@ report(Opts) ->
         OwnHash = i2p_peer:router_hash(),
         Status = i2p_peer:status(),
         Growth = erlang:max(0, Ri1 - Ri0),
+        Reachability = i2p_ssu2_reachability:status(),
+        ReachabilityDetail = i2p_ssu2_reachability:detail(),
+        %% Local tunnels this router has built or is actively carrying: the
+        %% outbound and inbound maps are the tunnels we created, as opposed to
+        %% `transit`, which is traffic we relay for others. A NATed router can
+        %% build outbound tunnels but never transit or inbound ones, so a
+        %% smoke report that only counted transit could not distinguish "no
+        %% demand" from "undialable".
+        TunnelsActive =
+            map_size(maps:get(tunnels, Trans, #{})) +
+                map_size(maps:get(inbound, Trans, #{})),
+        Counters = i2p_counters:snapshot(),
+        TunnelsBuiltInbound = maps:get(tunnels_built_inbound, Counters, 0),
+        TunnelsBuiltOutbound = maps:get(tunnels_built_outbound, Counters, 0),
+        TunnelsBuilt = TunnelsBuiltInbound + TunnelsBuiltOutbound,
+        TunnelsFailedInbound =
+            maps:get(tunnels_failed_inbound_timeout, Counters, 0) +
+                maps:get(tunnels_failed_inbound_rejected, Counters, 0) +
+                maps:get(tunnels_failed_inbound_invalid, Counters, 0),
+        TunnelsFailedOutbound =
+            maps:get(tunnels_failed_outbound_timeout, Counters, 0) +
+                maps:get(tunnels_failed_outbound_rejected, Counters, 0) +
+                maps:get(tunnels_failed_outbound_invalid, Counters, 0),
+        Ssu2Sessions =
+            maps:get(sessions, i2p_ssu2_sup:rtt_summary(), 0),
         #{
             <<"window_ms">> => WindowMs,
             <<"peers">> => connected_count(OwnHash, Status),
             <<"dialed">> => i2p_peer:dialed(),
             <<"netdb_router_info_growth">> => Growth,
             <<"floodfill_store_accepts">> => Growth,
-            <<"transit_relayed_tunnels">> => map_size(maps:get(transit, Trans, #{}))
+            <<"transit_relayed_tunnels">> => map_size(maps:get(transit, Trans, #{})),
+            <<"tunnels_built">> => TunnelsBuilt,
+            <<"tunnels_built_local">> => TunnelsBuilt,
+            <<"local_tunnels_built">> => TunnelsBuilt,
+            <<"tunnels_created">> => TunnelsBuilt,
+            <<"tunnels_built_inbound">> => TunnelsBuiltInbound,
+            <<"tunnels_built_outbound">> => TunnelsBuiltOutbound,
+            <<"tunnels_failed_inbound">> => TunnelsFailedInbound,
+            <<"tunnels_failed_outbound">> => TunnelsFailedOutbound,
+            <<"tunnels_failed_inbound_timeout">> => maps:get(
+                tunnels_failed_inbound_timeout, Counters, 0
+            ),
+            <<"tunnels_active">> => TunnelsActive,
+            <<"tunnels_active_local">> => TunnelsActive,
+            <<"local_tunnels_active">> => TunnelsActive,
+            <<"active_tunnels">> => TunnelsActive,
+            <<"ssu2_sessions">> => Ssu2Sessions,
+            <<"ssu2_session_count">> => Ssu2Sessions,
+            <<"ssu2_sessions_count">> => Ssu2Sessions,
+            <<"reachability">> => atom_to_binary(Reachability, utf8),
+            <<"reachability_status">> => atom_to_binary(Reachability, utf8),
+            <<"reachability_detail">> => ReachabilityDetail,
+            <<"profile">> => atom_to_binary(Profile, utf8)
         }
     after
         ok = shutdown()

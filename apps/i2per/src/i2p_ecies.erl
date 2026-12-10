@@ -441,8 +441,10 @@ encrypt_reply_layer(Key, Plaintext, RecordPosition) when
     RecordPosition >= 0,
     RecordPosition =< 7
 ->
-    IV = <<0:32, RecordPosition:64/little-unsigned>>,
-    i2p_crypto:chacha20_crypt(Key, IV, Plaintext).
+    %% i2pd's ChaCha20 uses counter 1 (Crypto.cpp: iv[0] = htole32(1)) and a
+    %% 12-byte nonce whose byte 4 is the record position.
+    IV = <<0:32, RecordPosition:8, 0:56>>,
+    i2p_crypto:chacha20_crypt(Key, IV, 1, Plaintext).
 
 -doc """
 Remove one iterative ChaCha20 layer from a reply record.
@@ -462,8 +464,10 @@ decrypt_reply_layer(Key, Layered, RecordPosition) when
     RecordPosition >= 0,
     RecordPosition =< 7
 ->
-    IV = <<0:32, RecordPosition:64/little-unsigned>>,
-    i2p_crypto:chacha20_crypt(Key, IV, Layered).
+    %% Matches i2pd's ChaCha20 reply-layer convention: counter 1, nonce byte
+    %% 4 is the record position (see f:encrypt_reply_layer/3).
+    IV = <<0:32, RecordPosition:8, 0:56>>,
+    i2p_crypto:chacha20_crypt(Key, IV, 1, Layered).
 
 %%%%%%% %%% Internal %%%%%%%
 

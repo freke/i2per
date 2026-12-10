@@ -26,10 +26,13 @@ NTCP2 endpoint; the default `false` publishes the firewalled cost-14 form.
     build_local/5,
     rebuild_router_info/1,
     rebuild_router_info/2,
+    rebuild_with_published_host/2,
+    rebuild_with_published_address/3,
     set_ssu2_introducers/2,
     ssu2_setting/0,
     ssu2_available/0,
     ssu2_preferred/0,
+    ssu2_port/1,
     allow_private_host/0
 ]).
 
@@ -141,22 +144,26 @@ build_local(
     %% Published addresses are collected by iterating the configured transports
     %% (Z2DRRT5): NTCP2 and SSU2 each contribute their own address when enabled,
     %% and contribute nothing when disabled or unavailable.
+    PublishedHost = published_host(Host),
     TransportLocal = #{
-        host => Host,
+        host => PublishedHost,
         port => Port,
         ssu2_port => ssu2_port(Port),
         static_pub => Pub,
         iv => IV,
         published => ntcp2_published(),
         ntcp2_published => ntcp2_published(),
-        intro_key => Intro
+        intro_key => Intro,
+        ssu2_published => public_endpoint_known(PublishedHost),
+        ssu2_introducers => [],
+        ssu2_family_host => PublishedHost
     },
     Addresses = i2p_transport:published_addresses(TransportLocal),
     %% `router.version` is the I2P API compatibility marker, not the i2per
     %% application release number.
     Opts = #{
         <<"netId">> => <<"2">>,
-        <<"router.version">> => <<"0.9.74">>,
+        <<"router.version">> => <<"0.9.66">>,
         <<"caps">> => local_caps()
     },
     RI = i2p_router_info:build(Identity, NowMs, Addresses, Opts, Seed),
@@ -173,7 +180,11 @@ build_local(
     case Ssu2Enabled of
         true ->
             SSU2 = i2p_transport:published_address(ssu2, TransportLocal),
-            Base#{intro_key => Intro, ssu2_addr => SSU2};
+            Base#{
+                intro_key => Intro,
+                ssu2_addr => SSU2,
+                ssu2_family_host => PublishedHost
+            };
         false ->
             Base
     end.
@@ -235,7 +246,8 @@ set_ssu2_introducers(Local = #{intro_key := Intro, static_pub := Pub}, Introduce
     Addresses = i2p_router_info:addresses(RI),
     Options = (i2p_router_info:options(RI))#{<<"caps">> => local_caps()},
     Published = maps:get(ssu2_addr, Local, undefined),
-    NewAddresses = swapped_addresses(Addresses, Published, Introducers, Pub, Intro),
+    FamilyHostOpt = maps:get(ssu2_family_host, Local, undefined),
+    NewAddresses = swapped_addresses(Addresses, Published, Introducers, Pub, Intro, FamilyHostOpt),
     NowMs = erlang:system_time(millisecond),
     Fresh = i2p_router_info:build(Identity, NowMs, NewAddresses, Options, Seed),
     Local#{ri => Fresh};
@@ -245,7 +257,7 @@ set_ssu2_introducers(Local, _Introducers) ->
 
 %% Replace the first SSU2-style address in the list (there is exactly one for
 %% a local router); keep every other address untouched.
-swapped_addresses(Addresses, Published, [], _Pub, _Intro) ->
+swapped_addresses(Addresses, Published, [], _Pub, _Intro, _FamilyHostOpt) ->
     %% Restore: put the published SSU2 address back in place of the current
     %% (possibly non-published) one. Without a stored published address the
     %% list is left as-is.
@@ -253,14 +265,19 @@ swapped_addresses(Addresses, Published, [], _Pub, _Intro) ->
         undefined -> Addresses;
         _ -> replace_first_ssu2(Addresses, Published)
     end;
-swapped_addresses(Addresses, Published, Introducers, Pub, Intro) ->
+swapped_addresses(Addresses, Published, Introducers, Pub, Intro, FamilyHostOpt) ->
     case first_ssu2(Addresses) of
         undefined ->
             Addresses;
         Current ->
+            FamilyHost =
+                case FamilyHostOpt of
+                    H when is_binary(H), H =/= <<>> -> H;
+                    _ -> family_host(Published, Current)
+                end,
             NewAddr =
                 i2p_router_info:ssu2_introducer_address(
-                    family_host(Published, Current), Pub, Intro, Introducers
+                    FamilyHost, Pub, Intro, Introducers
                 ),
             replace_first_ssu2(Addresses, NewAddr)
     end.
@@ -291,15 +308,35 @@ family_host(undefined, Current) ->
 
 %%%%%%%% %%% Internal %%%%%%%
 
+%% Whether a public endpoint is known for SSU2 publication. `true` when the
+%% operator pinned `published_host` to a non-empty binary (authoritative, even
+%% when that host is private under `allow_private_host`). Otherwise the supplied
+%% host must parse as an IP literal that `i2p_addr_policy:public/1` accepts;
+%% a non-literal hostname or an unparseable value is not a known public
+%% endpoint.
+public_endpoint_known(Host) when is_binary(Host), Host =/= <<>> ->
+    case application:get_env(i2per, published_host) of
+        {ok, H} when is_binary(H), H =/= <<>> ->
+            true;
+        _ ->
+            case inet:parse_address(binary_to_list(Host)) of
+                {ok, Ip} -> i2p_addr_policy:public(Ip);
+                {error, _} -> false
+            end
+    end;
+public_endpoint_known(_) ->
+    false.
+
 %% Router-level `caps` value: bandwidth class + reachability + floodfill.
-%% `R` (reachable) only when NTCP2 is published, the operator did not opt
-%% into a private/local host, and no measured peer test has contradicted it.
+%% `R` (reachable) only when NTCP2 is published and no measured peer test has
+%% contradicted it. `allow_private_host` no longer gates this: it means "bind
+%% to a private address", and reachability is decided by measurement (#JNJ3AB6).
 %% The default bandwidth class is `L` (overridable
 %% via app env `caps_bandwidth`); `f` is appended for a floodfill.
 local_caps() ->
     Bandwidth = application:get_env(i2per, caps_bandwidth, $L),
     Reachable =
-        ntcp2_published() andalso not allow_private_host() andalso not measured_firewalled(),
+        ntcp2_published() andalso not measured_firewalled(),
     Floodfill = i2p_floodfill:is_floodfill(),
     i2p_router_info:caps_string(Bandwidth, Reachable, Floodfill).
 
@@ -316,6 +353,16 @@ measured_firewalled() ->
         _ -> false
     end.
 
+%% Whether the NTCP2 address is published in the RouterInfo.
+%%
+%% A non-published (`false`) profile advertises an NTCP2 address in the
+%% introducer (non-dialable) form, with no host or port. Floodfills store
+%% such RouterInfos: the reserved-range / loopback rejection that stricter
+%% peers (i2pd) apply to published addresses does not apply to the
+%% non-published form, because there is no host to check. The cost of
+%% `false` is inbound reachability -- peers cannot dial us directly -- not
+%% store acceptance, so an unpublished profile is not expected to be
+%% dropped by floodfills.
 ntcp2_published() ->
     case application:get_env(i2per, ntcp2_published) of
         {ok, false} -> false;
@@ -326,6 +373,139 @@ allow_private_host() ->
     case application:get_env(i2per, allow_private_host) of
         {ok, true} -> true;
         _ -> false
+    end.
+
+%% The host we advertise in our RouterInfo. Defaults to the bind `host`; a
+%% NATed router sets `published_host` to its public address while keeping
+%% `host` as the private bind address (#JNJ3AB6).
+published_host(Default) ->
+    case application:get_env(i2per, published_host) of
+        {ok, H} when is_binary(H), H =/= <<>> -> H;
+        _ -> Default
+    end.
+
+-doc """
+Rebuild a router's local keys with a newly learned public address.
+
+Input: `Local` — the `t:i2p_peer:local_keys/0` map built by `f:build_local/4`
+(must carry `ri`, `sign_seed`, `static_pub`, `iv` and `port`); `NewHost` — the
+public address to publish, as a non-empty binary.
+Output: an updated local map whose RouterInfo is re-signed over `NewHost`,
+keeping the identity, signing key and ports stable. The router `hash` is
+unchanged.
+
+Used by the UPnP path when the gateway's external IP is discovered after boot,
+so a NATed router can publish a reachable address without a manual
+`published_host` (#JNJ3AB6).
+""".
+-spec rebuild_with_published_host(i2p_peer:local_keys(), binary()) -> i2p_peer:local_keys().
+rebuild_with_published_host(Local, NewHost) when is_binary(NewHost), NewHost =/= <<>> ->
+    rebuild_with_published_address(Local, NewHost, undefined).
+
+-doc """
+Rebuild a router's local keys with a newly learned public address, optionally
+over a different published SSU2 port.
+
+Input: `Local` — the `t:i2p_peer:local_keys/0` map built by `f:build_local/4`
+(must carry `ri`, `sign_seed`, `static_pub`, `iv` and `port`); `NewHost` — the
+public address to publish, as a non-empty binary; `NewSsu2Port` — the
+externally reachable UDP port, or `undefined` to keep whatever port is already
+published.
+Output: an updated local map whose RouterInfo is re-signed over `NewHost`,
+keeping the identity, signing key, TCP port and router hash stable.
+
+The optional port exists because the two discovery paths answer different
+questions. UPnP learns the gateway's external **IP** and maps the same port
+through, so it leaves the port alone. An SSU2 peer test reports the endpoint
+Charlie actually saw, which may be a NAT-assigned port unlike the one the
+listener bound — publishing only the IP would advertise an address that is
+half right and therefore unreachable (#7ZVJ155).
+
+Keeping the already-published port when `NewSsu2Port` is `undefined` is
+deliberate: a later UPnP IP update must not undo a port a peer test discovered.
+""".
+-spec rebuild_with_published_address(i2p_peer:local_keys(), binary(), undefined | 1..65535) ->
+    i2p_peer:local_keys().
+rebuild_with_published_address(Local, NewHost, NewSsu2Port) when
+    is_binary(NewHost),
+    NewHost =/= <<>>,
+    (NewSsu2Port =:= undefined orelse
+        (is_integer(NewSsu2Port) andalso NewSsu2Port >= 1 andalso NewSsu2Port =< 65535))
+->
+    #{
+        ri := RI,
+        static_pub := Pub,
+        iv := IV,
+        port := Port,
+        sign_seed := Seed
+    } = Local,
+    Intro = maps:get(intro_key, Local, <<>>),
+    Identity = i2p_router_info:identity(RI),
+    Configured = i2p_transport:configured(),
+    Ssu2Enabled = lists:member(ssu2, Configured) andalso ssu2_available(),
+    TransportLocal = #{
+        host => NewHost,
+        port => Port,
+        ssu2_port => published_ssu2_port(Local, Port, NewSsu2Port),
+        static_pub => Pub,
+        iv => IV,
+        published => ntcp2_published(),
+        ntcp2_published => ntcp2_published(),
+        intro_key => Intro,
+        ssu2_published => true,
+        ssu2_introducers => [],
+        ssu2_family_host => NewHost
+    },
+    Addresses = i2p_transport:published_addresses(TransportLocal),
+    Opts = #{
+        <<"netId">> => <<"2">>,
+        <<"router.version">> => <<"0.9.66">>,
+        <<"caps">> => local_caps()
+    },
+    Fresh = i2p_router_info:build(Identity, erlang:system_time(millisecond), Addresses, Opts, Seed),
+    SSU2 =
+        case Ssu2Enabled of
+            true -> i2p_transport:published_address(ssu2, TransportLocal);
+            false -> undefined
+        end,
+    Local#{
+        ri => Fresh,
+        ssu2_addr =>
+            case SSU2 of
+                undefined -> maps:get(ssu2_addr, Local, undefined);
+                _ -> SSU2
+            end,
+        ssu2_published => true,
+        ssu2_introducers => [],
+        ssu2_family_host => NewHost
+    }.
+
+%% The UDP port to publish: the caller's when it has one, otherwise the port
+%% already in the published SSU2 address, otherwise the configured default.
+published_ssu2_port(Local, TcpPort, undefined) ->
+    case published_ssu2_port(Local) of
+        undefined -> ssu2_port(TcpPort);
+        Port -> Port
+    end;
+published_ssu2_port(_Local, _TcpPort, Port) ->
+    Port.
+
+published_ssu2_port(Local) ->
+    case maps:get(ssu2_addr, Local, undefined) of
+        #{options := Options} ->
+            case maps:get(<<"port">>, Options, undefined) of
+                P when is_integer(P), P >= 1, P =< 65535 ->
+                    P;
+                P when is_binary(P), P =/= <<>> ->
+                    case string:to_integer(binary_to_list(P)) of
+                        {N, []} when N >= 1, N =< 65535 -> N;
+                        _ -> undefined
+                    end;
+                _ ->
+                    undefined
+            end;
+        _ ->
+            undefined
     end.
 
 %% SSU2 introduction key: deterministically derived from the router's static
@@ -414,6 +594,13 @@ ssu2_preferred() ->
         _ -> ssu2_setting() =:= prefer_udp
     end.
 
+-doc """
+The UDP port the SSU2 listener binds, given the router's TCP port.
+
+Input: the router's TCP port.
+Output: app env `i2per` -> `ssu2_port` when it is a valid port, the TCP port
+otherwise. One default, restated nowhere.
+""".
 %% SSU2 UDP port: defaults to the configured TCP port (like real routers,
 %% which serve both transports on the same port number).
 ssu2_port(TcpPort) ->

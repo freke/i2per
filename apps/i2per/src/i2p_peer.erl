@@ -61,8 +61,8 @@ and republishes it to the three closest floodfills.
 At boot the manager fires a one-shot, bounded floodfill-discovery kick (a
 short delay after `init`, `?FLOODFILL_DISCOVERY_KICK_MS` default, overridable
 via app env `i2per` -> `floodfill_discovery_delay_ms`). It selects at most
-three eligible floodfills and sends exploratory lookups toward them; when the
-NetDb has no eligible floodfill yet it falls back to at most three dialable
+four eligible floodfills and sends exploratory lookups toward them; when the
+NetDb has no eligible floodfill yet it falls back to at most four dialable
 known seeds. The reseed worker calls `f:discover/0` after its RouterInfos have
 traversed the manager, so the same bounded discovery runs after a successful
 fresh-client reseed instead of relying on a boot-time race. Incoming
@@ -106,17 +106,24 @@ i2p_peer:stop().
     start_link/2,
     learn_ri/1,
     discover/0,
+    topup/0,
+    explore/0,
     tunnel_lookup_reply/2,
     reply_via_outbound/3,
     lookup/2,
     publish/1,
     publish_floodfills/0,
+    apply_upnp_external_ip/1,
+    apply_external_address/2,
     advertise_introducers/1,
     relay_introducers/0,
     send_when_ready/2,
     status/0,
     dialed/0,
     router_hash/0,
+    register_pending_reply/2,
+    db_lookup_reply_unwrap/2,
+    handle_db_lookup_reply/4,
     stop/0
 ]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
@@ -183,12 +190,36 @@ i2p_peer:stop().
 %% tests to run it synchronously after init).
 -define(FLOODFILL_DISCOVERY_KICK_MS, 1500).
 
+%% Periodic, rate-limited top-up of managed peers from the NetDb. The boot
+%% kick dials only the three closest floodfills; this dials a few more routers
+%% per interval until a small target peer count is reached, so a router
+%% restarted against a populated NetDb grows its peer set instead of sitting
+%% at three. App env `peer_topup_delay_ms` / `peer_topup_interval_ms`
+%% override.
+-define(PEER_TOPUP_BATCH, 5).
+-define(PEER_TOPUP_TARGET, 20).
+-define(PEER_TOPUP_INTERVAL_MS, 1000).
+%% Periodic NetDb exploration: re-run the boot floodfill discovery on an
+%% interval so a long-running router keeps queuing exploratory RouterInfo
+%% lookups instead of sitting at its reseed bundle. App env
+%% `peer_exploration_delay_ms` / `peer_exploration_interval_ms` override.
+-define(PEER_EXPLORATION_DELAY_MS, 2000).
+-define(PEER_EXPLORATION_INTERVAL_MS, 60000).
+-define(DISCOVERY_FLOODFILL_COUNT, 4).
+-define(DISCOVERY_NON_FLOODFILL_COUNT, 4).
 %% The periodic re-test interval of the peer-test policy: every newly
 %% established SSU2 session is tested on connect, and this timer draws a fresh
 %% Bob from connected peers between connects — on-connect alone is
 %% structurally blind to a rebinding NAT changing our reachability with no new
 %% connection. App env `peertest_interval_ms` overrides.
 -define(PEERTEST_INTERVAL_MS, 900000).
+
+%% The 0.9.46 pending-ECIES-reply table: how long a reply tag stays valid,
+%% and the cap on the table. A reply that never arrives is dropped on the
+%% next registration; the cap drops the oldest entries when lookups outpace
+%% replies under a flaky path.
+-define(ECIES_REPLY_TTL_MS, 60_000).
+-define(ECIES_REPLY_MAX, 128).
 
 -doc """
 The router's local identity keys, shared between the managers. Carried by the
@@ -208,7 +239,16 @@ the Ed25519 seed used to re-sign RouterInfos.
     intro_key => binary(),
     %% The originally published SSU2 address, kept for restoring reachable
     %% publication after a firewalled (introducer) swap.
-    ssu2_addr => i2p_router_info:router_address()
+    ssu2_addr => i2p_router_info:router_address(),
+    %% Whether the SSU2 address is published in dialable form. Defaults to
+    %% `true` for legacy callers and rebuilt (discovered) addresses.
+    ssu2_published => boolean(),
+    %% Introducers used for the non-published SSU2 address form.
+    ssu2_introducers => [i2p_router_info:introducer()],
+    %% The host used only for the caps family of a non-published SSU2
+    %% address (the boot bind / published host). It is never published as an
+    %% option of that address; it selects `4` vs `6` in `caps`.
+    ssu2_family_host => binary()
 }.
 
 -doc """
@@ -260,6 +300,66 @@ Output: `ok` — the work is queued.
 -spec publish_floodfills() -> ok.
 publish_floodfills() ->
     gen_server:cast(?MODULE, publish_floodfills).
+
+-doc """
+Apply an externally discovered public address (from UPnP) to the running
+router's published RouterInfo, when the operator has not pinned one
+explicitly. Rebuilds and republishes the RouterInfo so a NATed router becomes
+reachable without a manual `published_host` (#JNJ3AB6).
+""".
+-spec apply_upnp_external_ip(binary() | string()) -> ok.
+apply_upnp_external_ip(Host) when is_list(Host) ->
+    apply_upnp_external_ip(list_to_binary(Host));
+apply_upnp_external_ip(Host) when is_binary(Host) ->
+    case published_host_pinned() of
+        true ->
+            %% Operator pinned a published host: do not override.
+            ok;
+        false ->
+            gen_server:cast(?MODULE, {apply_upnp_external_ip, Host}),
+            ok
+    end.
+
+-doc """
+Apply the endpoint a Charlie reported for this router in an SSU2 peer test.
+
+This is the discovery path that needs neither UPnP nor an operator-pinned
+`published_host` (#7ZVJ155). The address comes from message 7's Address block:
+Charlie's view of where our message 6 arrived from, which is the externally
+mapped IP and port. Rebuilding publishes both, because a NAT may rewrite the
+port as well as the address, and publishing only the IP advertises an endpoint
+no peer can dial.
+
+Nothing is applied while `published_host` is pinned — an explicit operator
+choice always wins over discovery — and a reported endpoint that is not public
+is refused while `live_network` is true, so a peer test run over a private or
+loopback path cannot poison a live RouterInfo.
+
+Input: the observed IP, 4 or 16 bytes in network order; the observed port, or
+`undefined` when the source only knows the host (an ordinary-session Address
+block, where a peer's view of our source port is not a listener address and
+must not churn the published port, #XMTWNYY). Output: `ok` — the rebuild and
+re-announce are queued.
+""".
+-spec apply_external_address(binary(), undefined | 1..65535) -> ok.
+apply_external_address(IpBin, Port) when
+    is_binary(IpBin),
+    (Port =:= undefined orelse (is_integer(Port) andalso Port >= 1 andalso Port =< 65535))
+->
+    case published_host_pinned() of
+        true ->
+            logger:info("SSU2 external address not applied: published_host is pinned"),
+            ok;
+        false ->
+            gen_server:cast(?MODULE, {apply_external_address, IpBin, Port}),
+            ok
+    end.
+
+published_host_pinned() ->
+    case application:get_env(i2per, published_host) of
+        {ok, H} when is_binary(H), H =/= <<>> -> true;
+        _ -> false
+    end.
 
 -doc """
 Publish this router as firewalled: swap its published SSU2 address for a
@@ -359,13 +459,23 @@ learn_ri(RI) ->
 -doc """
 Start bounded discovery from the current NetDb.
 
-Input: none. Output: `ok`. The peer manager chooses at most three eligible
+Input: none. Output: `ok`. The peer manager chooses at most four eligible
 floodfills and queues exploratory lookups. If the NetDb has no eligible
-floodfill yet, it tries up to three known seed routers.
+floodfill yet, it tries up to four known seed routers.
 """.
 -spec discover() -> ok.
 discover() ->
     gen_server:cast(?MODULE, discover).
+
+-doc "Run one rate-limited peer top-up pass from the current NetDb.".
+-spec topup() -> ok.
+topup() ->
+    gen_server:cast(?MODULE, topup).
+
+-doc "Run one NetDb exploration pass: re-run floodfill discovery.".
+-spec explore() -> ok.
+explore() ->
+    gen_server:cast(?MODULE, explore_netdb).
 
 -doc "Stop the peer manager gracefully.".
 -spec stop() -> ok.
@@ -392,7 +502,9 @@ init([Local, Seeds]) ->
     ),
     RefreshRef = erlang:send_after(?REFRESH_INTERVAL_SECONDS * 1000, self(), refresh_routerinfo),
     KickRef = erlang:send_after(discovery_kick_ms(), self(), kick_floodfill_discovery),
-    {ok, #{
+    TopupRef = erlang:send_after(topup_delay_ms(), self(), peer_topup),
+    ExplorationRef = erlang:send_after(exploration_delay_ms(), self(), explore_netdb),
+    State0 = #{
         local => Local,
         known => maps:from_list([{maps:get(hash, C), C} || C <- SeedConfigs]),
         %% The operator's seed order, kept apart from `known` because it is
@@ -405,9 +517,12 @@ init([Local, Seeds]) ->
         inbound => #{},
         pending => #{},
         pending_sends => #{},
+        pending_ecies_replies => #{},
         our_hash => i2p_router_info:hash(maps:get(ri, Local)),
         refresh_ref => RefreshRef,
         discovery_kick_ref => KickRef,
+        topup_ref => TopupRef,
+        exploration_ref => ExplorationRef,
         %% The peer-test policy's periodic re-test: armed at boot like the
         %% sweep and refresh timers, drawing a fresh Bob from connected SSU2
         %% peers each time it fires.
@@ -418,7 +533,9 @@ init([Local, Seeds]) ->
         %% this process's dispatch either way.
         relay_tags => #{},
         sweep_ref => erlang:send_after(?SWEEP_INTERVAL_SECONDS * 1000, self(), sweep)
-    }}.
+    },
+    State1 = hydrate_known(State0),
+    {ok, State1}.
 
 handle_call(router_hash, _From, State) ->
     Local = maps:get(local, State),
@@ -450,8 +567,11 @@ handle_cast({lookup, PeerHash, LookupType}, State) ->
             {ok, PeerState} = peer_state(PeerHash, State),
             ConnPid = maps:get(conn, PeerState),
             Transport = maps:get(transport, PeerState, ntcp2),
-            send_db_lookup(ConnPid, Transport, maps:get(our_hash, State), PeerHash, LookupType),
-            {noreply, State};
+            {ok, State1} =
+                send_db_lookup(
+                    ConnPid, Transport, maps:get(our_hash, State), PeerHash, LookupType, State
+                ),
+            {noreply, State1};
         _ ->
             State1 = enqueue_lookup(PeerHash, LookupType, State),
             {noreply, maybe_connect(PeerHash, State1)}
@@ -460,6 +580,10 @@ handle_cast({publish, PeerHash}, State) ->
     {noreply, maybe_connect(PeerHash, State)};
 handle_cast(publish_floodfills, State) ->
     {noreply, floodfill_publish(State)};
+handle_cast({apply_upnp_external_ip, Host}, State) ->
+    {noreply, publish_external_address(Host, undefined, State)};
+handle_cast({apply_external_address, IpBin, Port}, State) ->
+    {noreply, apply_observed_address(IpBin, Port, State)};
 handle_cast({advertise_introducers, Introducers}, State) ->
     Local = i2p_identity:set_ssu2_introducers(maps:get(local, State), Introducers),
     {noreply, floodfill_publish(State#{local := Local})};
@@ -487,6 +611,8 @@ handle_cast(stop, State) ->
     #{peers := Peers} = State,
     _ = cancel_timer(maps:find(refresh_ref, State)),
     _ = cancel_timer(maps:find(discovery_kick_ref, State)),
+    _ = cancel_timer(maps:find(topup_ref, State)),
+    _ = cancel_timer(maps:find(exploration_ref, State)),
     _ = cancel_timer(maps:find(peertest_ref, State)),
     _ = cancel_timer(maps:find(sweep_ref, State)),
     lists:foreach(
@@ -507,7 +633,11 @@ handle_cast(stop, State) ->
 handle_cast({learn_ri, RI}, State) ->
     {noreply, learn_ri(RI, State)};
 handle_cast(discover, State) ->
-    {noreply, kick_floodfill_discovery(State)};
+    {noreply, peer_topup(kick_floodfill_discovery(State))};
+handle_cast(topup, State) ->
+    {noreply, peer_topup(State)};
+handle_cast(explore_netdb, State) ->
+    {noreply, explore_netdb(State)};
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
@@ -566,6 +696,30 @@ handle_info(refresh_routerinfo, State) ->
     {noreply, State1#{refresh_ref := RefreshRef}};
 handle_info(kick_floodfill_discovery, State) ->
     {noreply, kick_floodfill_discovery(State)};
+handle_info(peer_topup, State) ->
+    Interval = topup_interval_ms(),
+    State1 =
+        case Interval of
+            0 -> peer_topup_loop(State);
+            _ -> peer_topup(State)
+        end,
+    case Interval of
+        0 ->
+            {noreply, State1#{topup_ref := undefined}};
+        _ ->
+            Ref = erlang:send_after(Interval, self(), peer_topup),
+            {noreply, State1#{topup_ref := Ref}}
+    end;
+handle_info(explore_netdb, State) ->
+    Interval = exploration_interval_ms(),
+    State1 = explore_netdb(State),
+    case Interval of
+        0 ->
+            {noreply, State1#{exploration_ref := undefined}};
+        _ ->
+            Ref = erlang:send_after(Interval, self(), explore_netdb),
+            {noreply, State1#{exploration_ref := Ref}}
+    end;
 handle_info(sweep, State) ->
     State1 = sweep(State),
     Ref = erlang:send_after(?SWEEP_INTERVAL_SECONDS * 1000, self(), sweep),
@@ -789,6 +943,12 @@ store_relay_tags(ConnPid, Blocks, State) ->
         {Hash, _PeerState} ->
             {Tags, Rest} = lists:partition(fun is_relay_tag_block/1, Blocks),
             TagMap = store_tags(Hash, Tags, maps:get(relay_tags, State, #{})),
+            case Tags of
+                [] ->
+                    ok;
+                _ ->
+                    maybe_advertise_introducers(TagMap)
+            end,
             {State#{relay_tags => TagMap}, Rest};
         not_found ->
             {State, Blocks}
@@ -806,7 +966,19 @@ store_tags(Hash, [{relay_tag, Tag} | Rest], TagMap) ->
 %% the introducer list stops naming a peer that cannot relay.
 drop_relay_tags(Hash, State) ->
     TagMap = maps:get(relay_tags, State, #{}),
-    State#{relay_tags => maps:filter(fun(_Tag, H) -> H =/= Hash end, TagMap)}.
+    Affected = lists:any(fun({_Tag, H}) -> H =:= Hash end, maps:to_list(TagMap)),
+    NewTagMap = maps:filter(fun(_Tag, H) -> H =/= Hash end, TagMap),
+    State1 = State#{relay_tags => NewTagMap},
+    %% A peer that issued us tags going away can leave the firewalled-mode
+    %% address naming a dead introducer. Re-advertise the surviving set (or
+    %% hold off when none remain) so the published form tracks liveness.
+    case Affected of
+        true ->
+            maybe_advertise_introducers(NewTagMap);
+        false ->
+            ok
+    end,
+    State1.
 
 %% The introducers a firewalled-mode address swap is built from: the relay tags
 %% peers have issued us, as up to three `t:i2p_router_info:introducer/0`
@@ -816,6 +988,26 @@ relay_introducers(TagMap) ->
         #{hash => Hash, tag => Tag}
      || {Tag, Hash} <- lists:sublist(maps:to_list(TagMap), 3)
     ].
+
+maybe_advertise_introducers(TagMap) ->
+    case application:get_env(i2per, measured_reachability) of
+        {ok, firewalled} ->
+            case whereis(i2p_peer) of
+                undefined ->
+                    ok;
+                _Peer ->
+                    Introducers = relay_introducers(TagMap),
+                    case Introducers of
+                        [] ->
+                            ok;
+                        _ ->
+                            advertise_introducers(Introducers),
+                            ok
+                    end
+            end;
+        _ ->
+            ok
+    end.
 
 %% ----------------------------------------------------------------------
 %% Peer-test policy
@@ -829,18 +1021,16 @@ relay_introducers(TagMap) ->
 %% stays pinned. NTCP2 sessions carry no peer-test block, so theirs are not
 %% tested here.
 maybe_initiate_peertest(ssu2, ConnPid, PeerHash, State) ->
-    case i2p_identity:allow_private_host() of
-        true ->
+    %% `allow_private_host` no longer short-circuits peer testing: it means
+    %% "bind to a private address", not "inbound is impossible" (#JNJ3AB6).
+    case asserted_endpoint(State) of
+        {ok, {Port, Ip}} ->
+            i2p_ssu2_conn:initiate_peertest(ConnPid, PeerHash, Port, Ip),
+            announce_test_started(Ip),
             State;
-        false ->
-            case asserted_endpoint(State) of
-                {ok, {Port, Ip}} ->
-                    i2p_ssu2_conn:initiate_peertest(ConnPid, PeerHash, Port, Ip),
-                    announce_test_started(Ip),
-                    State;
-                error ->
-                    State
-            end
+        error ->
+            logger:info("SSU2 peer test not initiated: no published SSU2 address"),
+            State
     end;
 maybe_initiate_peertest(_Transport, _ConnPid, _PeerHash, State) ->
     State.
@@ -872,6 +1062,107 @@ parse_asserted(Host, PortStr) ->
         {error, _} -> error
     end.
 
+%% %%%%% Externally discovered addresses %%%%% %%%
+
+%% A peer reported where it saw our traffic arrive. Validate the observation
+%% before it can reach the published RouterInfo: the bytes must be one of the two
+%% address families, a supplied port must be one a listener can sit on (an
+%% ordinary-session observation supplies only the host, as `undefined`), and on
+%% the live network the address must be public. A private or loopback observation
+%% is useful only in a test bed, where `live_network` is false.
+apply_observed_address(IpBin, Port, State) when
+    is_binary(IpBin),
+    (Port =:= undefined orelse (is_integer(Port) andalso Port >= 1024 andalso Port =< 65535))
+->
+    case byte_size(IpBin) of
+        4 -> publish_observed_address(ip_tuple(IpBin), Port, State);
+        16 -> publish_observed_address(ip_tuple(IpBin), Port, State);
+        _ -> State
+    end;
+apply_observed_address(_IpBin, _Port, State) ->
+    State.
+
+publish_observed_address(Ip, Port, State) ->
+    case live_network() andalso not i2p_addr_policy:public(Ip) of
+        true ->
+            logger:info("SSU2 external address refused: private address on live network"),
+            State;
+        false ->
+            publish_external_address(iolist_to_binary(inet:ntoa(Ip)), Port, State)
+    end.
+
+%% Rebuild the RouterInfo over an externally learned host (and, for a peer-test
+%% observation, port) and re-announce it. An address already published is not a
+%% change: rebuilding would only churn the signature and the NetDb entry.
+%%
+%% The no-local-keys case is a manager still booting with no RouterInfo yet;
+%% the discovery is dropped rather than crashing the boot.
+publish_external_address(Host, Port, State) when is_binary(Host), Host =/= <<>> ->
+    case maps:get(local, State, undefined) of
+        undefined ->
+            State;
+        Local ->
+            case endpoint_unchanged(Host, Port, Local) of
+                true ->
+                    State;
+                false ->
+                    Ssu2Port =
+                        case Port of
+                            undefined ->
+                                case maps:get(ssu2_addr, Local, undefined) of
+                                    #{options := #{<<"port">> := P}} when is_integer(P) -> P;
+                                    _ -> maps:get(port, Local, undefined)
+                                end;
+                            _ ->
+                                Port
+                        end,
+                    logger:info(
+                        "external address published: host=~s ntcp2_port=~p ssu2_port=~p",
+                        [Host, maps:get(port, Local, undefined), Ssu2Port]
+                    ),
+                    NewLocal = i2p_identity:rebuild_with_published_address(Local, Host, Port),
+                    floodfill_publish(State#{local := NewLocal})
+            end
+    end;
+publish_external_address(_Host, _Port, State) ->
+    State.
+
+%% `Port = undefined` means "keep the published port": UPnP moves the host and
+%% maps the same port through, and must not undo a port learned from a peer
+%% test. In that case the endpoint is unchanged when the host alone matches.
+endpoint_unchanged(Host, Port, Local) ->
+    case maps:get(ssu2_addr, Local, undefined) of
+        #{options := Options} ->
+            same_host(maps:get(<<"host">>, Options, undefined), Host) andalso
+                same_port(maps:get(<<"port">>, Options, undefined), Port);
+        _ ->
+            false
+    end.
+
+same_host(Current, Host) when is_binary(Current) ->
+    Current =:= Host orelse
+        case inet:parse_address(binary_to_list(Current)) of
+            {ok, Ip} -> iolist_to_binary(inet:ntoa(Ip)) =:= Host;
+            _ -> false
+        end;
+same_host(_Current, _Host) ->
+    false.
+
+same_port(_Current, undefined) ->
+    true;
+same_port(Current, Port) when is_binary(Current) ->
+    case string:to_integer(binary_to_list(Current)) of
+        {N, []} -> N =:= Port;
+        _ -> false
+    end;
+same_port(Current, Port) when is_integer(Current) ->
+    Current =:= Port;
+same_port(_Current, _Port) ->
+    false.
+
+live_network() ->
+    application:get_env(i2per, live_network) =:= {ok, true}.
+
 %% Tell the reachability manager a test went in flight, so the family's rung
 %% reads `testing` until the result lands. Announce-shaped: an absent manager
 %% is a skip rather than a raise.
@@ -895,20 +1186,16 @@ ip_tuple(Ip) when byte_size(Ip) =:= 16 ->
 %% short-circuit as the on-connect trigger.
 periodic_peertest(State) ->
     State1 = arm_peertest(State),
-    case i2p_identity:allow_private_host() of
-        true ->
+    case {draw_fresh_bob(State1), asserted_endpoint(State1)} of
+        {undefined, _} ->
             State1;
-        false ->
-            case {draw_fresh_bob(State1), asserted_endpoint(State1)} of
-                {undefined, _} ->
-                    State1;
-                {_, error} ->
-                    State1;
-                {{ConnPid, PeerHash}, {ok, {Port, Ip}}} ->
-                    i2p_ssu2_conn:initiate_peertest(ConnPid, PeerHash, Port, Ip),
-                    announce_test_started(Ip),
-                    State1
-            end
+        {_, error} ->
+            logger:info("SSU2 peer test not initiated: no published SSU2 address"),
+            State1;
+        {{ConnPid, PeerHash}, {ok, {Port, Ip}}} ->
+            i2p_ssu2_conn:initiate_peertest(ConnPid, PeerHash, Port, Ip),
+            announce_test_started(Ip),
+            State1
     end.
 
 arm_peertest(State) ->
@@ -1079,12 +1366,31 @@ note_unhandled_ssu2_block(ConnPid, Block, State) ->
         true ->
             State;
         false ->
+            maybe_notify_unhandled_ssu2_block(Block, Name, Identity),
+            State#{unhandled_ssu2_blocks => Seen#{Key => true}}
+    end.
+
+%% Log and announce an unhandled SSU2 block unless it is expected to be
+%% unhandled in the current configuration. Coordinator-owned relay/peer-test
+%% shapes are forwarded only when their coordinator is enabled; when disabled
+%% they are intentionally unclaimed, and warning once per peer/kind during join
+%% is noise rather than a signal. The counter still increments on every block.
+maybe_notify_unhandled_ssu2_block(Block, Name, Identity) ->
+    case expected_unhandled_ssu2_block(Block) of
+        true ->
+            ok;
+        false ->
             i2p_events:notify({ssu2_block_unhandled, Name}),
             i2p_log:emit(
                 unhandled_ssu2_block_peer, "unhandled ssu2 ~0p block from ~0p", [Name, Identity]
-            ),
-            State#{unhandled_ssu2_blocks => Seen#{Key => true}}
+            )
     end.
+
+expected_unhandled_ssu2_block(Block) ->
+    RelayOwned = is_relay_block(Block),
+    PtOwned = is_peertest_coord_block(Block),
+    (RelayOwned andalso not i2p_relay_coord:enabled()) orelse
+        (PtOwned andalso not i2p_peertest_coord:enabled()).
 
 %% The first element is the block's own name for every shape the SSU2 codec
 %% produces, so this classifies without repeating `f:i2p_ssu2_conn:block_kind/1`
@@ -1191,12 +1497,13 @@ handle_down(MonRef, Reason, State) ->
         {PeerHash, PeerState} ->
             handle_dial_down(PeerHash, PeerState, Reason, State);
         not_found ->
-            handle_conn_down(MonRef, State)
+            handle_conn_down(MonRef, Reason, State)
     end.
 
-handle_conn_down(MonRef, State) ->
+handle_conn_down(MonRef, Reason, State) ->
     case find_peer_by_mon(MonRef, State) of
         {PeerHash, PeerState} ->
+            i2p_log:debug(peer_disconnected, #{peer => PeerHash, reason => Reason}),
             i2p_events:notify({peer_disconnected, PeerHash}),
             %% A session that dies by monitor `DOWN` (idle timeout, protocol
             %% error, crash) never sends `{ssu2_closed, ...}`, so the
@@ -1217,6 +1524,7 @@ handle_conn_down(MonRef, State) ->
         not_found ->
             case find_inbound_by_mon(MonRef, State) of
                 {ConnPid, Hash} ->
+                    i2p_log:debug(peer_disconnected, #{peer => Hash, reason => Reason}),
                     i2p_events:notify({peer_disconnected, Hash}),
                     %% Inbound session death, the same cleanup story.
                     forward_coord_closed(ConnPid, State),
@@ -1334,7 +1642,19 @@ network_allowed(PeerHash, State) ->
 maybe_connect_status(none, PeerHash, State) ->
     case find_peer_config(PeerHash, State) of
         undefined ->
-            State;
+            %% NetDb-aware demand dial: a send to a hash we do not yet have a
+            %% config for may still name a router the NetDb knows about (e.g. a
+            %% tunnel build's first hop). Reuse the same connect_to_hash/2 path
+            %% floodfill discovery and publication use, so the RouterInfo is
+            %% remembered and the dial starts only when it is dialable. Per-send
+            %% and bounded by dialable_ri/1, so a populated NetDb never becomes
+            %% a burst of dials. The NetDb service is consulted only when it is
+            %% running: a manager exercised without it (the direct-callback unit
+            %% tests) keeps the previous "no config, no dial" behaviour.
+            case whereis(i2p_netdb_srv) of
+                undefined -> State;
+                _ -> connect_to_hash(PeerHash, State)
+            end;
         PeerConfig ->
             Dial = start_dial(PeerHash, PeerConfig, maps:get(local, State)),
             PeerState = #{
@@ -1409,7 +1729,9 @@ handle_dial_down(PeerHash, PeerState, Reason, State) ->
     case dial_stranded(PeerState) of
         true ->
             ok = i2p_counters:add(dials_escaped, 1),
-            handle_connect_failed(PeerHash, {dial_died, Reason}, State1);
+            handle_connect_failed(
+                PeerHash, {dial_died, unwrap_ssu2_handshake_timeout(Reason)}, State1
+            );
         false ->
             State1
     end.
@@ -1502,8 +1824,20 @@ init_connect(PeerHash, #{ri := RemoteRI}, Local) ->
 park_reported(_PeerHash, not_attempted) ->
     ok;
 park_reported(PeerHash, Reason) ->
+    NormalReason = unwrap_ssu2_handshake_timeout(Reason),
     ok = i2p_counters:add(ssu2_dials_parked, 1),
-    ok = i2p_events:notify({ssu2_dial_parked, PeerHash, Reason}).
+    ok = i2p_events:notify({ssu2_dial_parked, PeerHash, NormalReason}).
+
+%% A handshake timeout used to leave the session process with
+%% `{handshake_timeout, Phase}` as its exit reason, which a `temporary`
+%% child reports as a crash. It now stops with `{shutdown, {handshake_timeout,
+%% Phase}}` so no report is raised; unwrap that here so the peer-facing event
+%% and park reason keep their original shape (see #KA909BJ).
+-spec unwrap_ssu2_handshake_timeout(term()) -> term().
+unwrap_ssu2_handshake_timeout({shutdown, {handshake_timeout, Phase}}) ->
+    {handshake_timeout, Phase};
+unwrap_ssu2_handshake_timeout(Reason) ->
+    Reason.
 
 %% Tell the manager which transport this dial is about to attempt, before it
 %% blocks on the attempt.
@@ -1545,18 +1879,77 @@ attempt_announced(PeerHash, Transport) ->
 %% local map. The reason vocabulary itself is checked where it is observable --
 %% in `t:i2p_events:event/0`, at the `f:notify/1` call site.
 ssu2_connect(PeerHash, RemoteRI, Local) ->
+    RemoteAddresses = i2p_router_info:ssu2_address_options(RemoteRI),
     case
         lists:member(ssu2, i2p_transport:configured()) andalso
             i2p_identity:ssu2_preferred() andalso
             erlang:whereis(i2p_ssu2_listener) =/= undefined andalso
-            i2p_router_info:ssu2_address_options(RemoteRI) =/= error
+            RemoteAddresses =/= error
     of
         false ->
             {fallback, not_attempted};
         true ->
-            ok = attempt_announced(PeerHash, ssu2),
-            ssu2_connect_ready(PeerHash, RemoteRI, Local)
+            case local_ssu2_dial_routable(Local, RemoteAddresses) of
+                ok ->
+                    ok = attempt_announced(PeerHash, ssu2),
+                    ssu2_connect_ready(PeerHash, RemoteRI, Local);
+                {unroutable, Host} ->
+                    {fallback, {local_address_unroutable, Host}}
+            end
     end.
+
+%% A listener bound to a loopback address can source datagrams to loopback only:
+%% the kernel refuses every other destination before the packet reaches the wire.
+%% A direct dial would therefore retransmit in silence for the whole handshake
+%% budget and exit `{handshake_timeout, session_request}`, which is
+%% indistinguishable from a peer that never answered. Refuse it here, before a
+%% session is spawned, so the NTCP2 fallback runs and the park reason names the
+%% real cause (see #G6VD536).
+%%
+%% The bind host is the SSU2 address in this router's own RouterInfo -- the same
+%% value `m:i2per_sup` started the listener with. A private address is left alone:
+%% the kernel can source it, NAT rewrites it, and only loopback is categorically
+%% unable to leave the machine.
+%%
+%% **A loopback-to-loopback dial is allowed.** That is a test bed or a pair of
+%% coordinators on one host, not the defect: the kernel sources it happily, and
+%% refusing it would break every SSU2 case in this project's own suites. So the
+%% remote side is consulted too, and only a remote that is not itself loopback
+%% makes the bind host fatal. A firewalled remote counts as not-loopback, because
+%% the dial would then leave through a public introducer, which a loopback socket
+%% cannot reach either.
+local_ssu2_dial_routable(Local, RemoteAddresses) ->
+    LocalHost = published_host(maps:get(ri, Local)),
+    case loopback_literal(LocalHost) of
+        false ->
+            ok;
+        true ->
+            case RemoteAddresses of
+                {ok, #{published := true, host := RemoteHost}} ->
+                    case loopback_literal(RemoteHost) of
+                        true -> ok;
+                        false -> {unroutable, LocalHost}
+                    end;
+                _ ->
+                    {unroutable, LocalHost}
+            end
+    end.
+
+published_host(RI) ->
+    case i2p_router_info:ssu2_address_options(RI) of
+        {ok, #{host := Host}} -> Host;
+        _ -> undefined
+    end.
+
+loopback_literal(Host) when is_binary(Host) ->
+    loopback_literal(binary_to_list(Host));
+loopback_literal(Host) when is_list(Host) ->
+    case inet:parse_address(Host) of
+        {ok, IP} -> i2p_addr_policy:family(IP) =:= loopback;
+        {error, _} -> false
+    end;
+loopback_literal(_) ->
+    false.
 
 ssu2_connect_ready(PeerHash, RemoteRI, Local) ->
     {ok, RemoteOpts} = i2p_router_info:ssu2_address_options(RemoteRI),
@@ -1799,8 +2192,9 @@ handle_block(ConnPid, Transport, #{type := 3, data := Data}, State) ->
             handle_db_search_reply(ConnPid, Transport, Body, State);
         {ok, #{type := 10}} ->
             State;
+        {ok, #{type := 11} = Msg} ->
+            handle_db_lookup_reply(ConnPid, Transport, Msg, State);
         {ok, #{type := Type} = Msg} when
-            Type =:= 11;
             Type =:= 18;
             Type =:= 19;
             Type =:= 25;
@@ -1866,6 +2260,10 @@ See #1Q4JREN.
 """.
 -type ssu2_park_reason() ::
     not_attempted
+    %% The listener is bound to a loopback address, so the kernel would refuse
+    %% every datagram to a non-loopback peer with `einval`. The dial is refused
+    %% before a session exists, and carries the bind host that cannot be used.
+    | {local_address_unroutable, binary()}
     %% `m:i2p_ssu2_conn`'s handshake ran out of retransmits, naming the phase.
     | {handshake_timeout, atom()}
     %% A datagram arrived and could not be used. Proof UDP works that way.
@@ -2067,7 +2465,7 @@ handle_db_lookup(ConnPid, Transport, Body, State) ->
                     tunnel_lookup_reply(Parsed, OurHash),
                     State;
                 undefined ->
-                    answer_over_conn(ConnPid, Transport, Parsed, State),
+                    answer_over_conn(ConnPid, Transport, Parsed),
                     State
             end;
         error ->
@@ -2075,23 +2473,86 @@ handle_db_lookup(ConnPid, Transport, Body, State) ->
             State
     end.
 
-answer_over_conn(ConnPid, Transport, #{key := Key, type := Type, excluded := Excluded}, State) ->
-    case lookup_reply(Type, Key, Excluded) of
-        {store_ri, RI} ->
-            send_store(ConnPid, Transport, Key, RI, 0, undefined);
-        {store_ls, LS} ->
-            send_ls_store(ConnPid, Transport, Key, LS);
-        {search, PeerHashes} ->
-            send_search_reply(ConnPid, Transport, Key, PeerHashes, State)
+answer_over_conn(ConnPid, Transport, Parsed) ->
+    #{key := Key, type := Type, excluded := Excluded} = Parsed,
+    StdMsg =
+        case lookup_reply(Type, Key, Excluded) of
+            {store_ri, RI} ->
+                i2p_i2np:db_store(
+                    Key,
+                    0,
+                    0,
+                    undefined,
+                    i2p_i2np:router_info_data(i2p_router_info:to_binary(RI))
+                );
+            {store_ls, LS} ->
+                ls_store_msg(LS, Key);
+            {search, PeerHashes} ->
+                i2p_i2np:db_search_reply(Key, PeerHashes, maps:get(from, Parsed))
+        end,
+    send_reply_msg(ConnPid, Transport, Parsed, StdMsg),
+    ok.
+
+%% `ls_store_msg/2` — the DatabaseStore message for a LeaseSet answer, the
+%% same payload `f:send_ls_store/4` writes, as data for `f:send_reply_msg/4`.
+-spec ls_store_msg(
+    {ls2, i2p_leaset:lease_set()}
+    | {ls1, i2p_leaset_v1:lease_set()}
+    | {ls5, binary()}
+    | {ls7, binary()},
+    i2p_crypto:hash()
+) ->
+    i2p_i2np:i2np_message().
+ls_store_msg({ls2, LS}, Key) ->
+    i2p_i2np:db_store(Key, i2p_leaset:store_type(), 0, undefined, i2p_leaset:to_binary(LS));
+ls_store_msg({ls1, LS}, Key) ->
+    i2p_i2np:db_store(
+        Key, i2p_leaset_v1:store_type(), 0, undefined, i2p_leaset_v1:to_binary(LS)
+    );
+ls_store_msg({ls5, Bin}, Key) ->
+    i2p_i2np:db_store(Key, 5, 0, undefined, Bin);
+ls_store_msg({ls7, Bin}, Key) ->
+    i2p_i2np:db_store(Key, 7, 0, undefined, Bin).
+
+%% Send a direct DatabaseLookup reply. When the request carried the ECIESFlag,
+%% the reply rides an Existing Session garlic message sealed with the
+%% requester's enclosed reply keys (0.9.46+); otherwise it is the raw message.
+-spec send_reply_msg(
+    pid(),
+    ntcp2 | ssu2,
+    i2p_i2np:db_lookup(),
+    i2p_i2np:i2np_message()
+) -> ok.
+send_reply_msg(ConnPid, Transport, Parsed, StdMsg) ->
+    case maps:get(ecies_reply, Parsed, undefined) of
+        undefined ->
+            send_i2np(ConnPid, Transport, StdMsg);
+        #{reply_key := ReplyKey, reply_tag := ReplyTag} ->
+            Clove = reply_clove(Parsed, StdMsg),
+            Garlic = i2p_garlic:wrap_existing_session([Clove], ReplyKey, ReplyTag),
+            send_i2np(ConnPid, Transport, Garlic)
     end,
     ok.
+
+%% The garlic clove wrapping a direct lookup reply for an ECIES request:
+%% addressed to the requester, carrying the DatabaseStore/DatabaseSearchReply
+%% as the clove data.
+-spec reply_clove(i2p_i2np:db_lookup(), i2p_i2np:i2np_message()) -> i2p_garlic:clove().
+reply_clove(Parsed, StdMsg) ->
+    #{
+        delivery => {router, maps:get(from, Parsed)},
+        type => maps:get(type, StdMsg),
+        msg_id => maps:get(msg_id, StdMsg),
+        expiration => maps:get(expiration, StdMsg),
+        data => maps:get(body, StdMsg)
+    }.
 
 %% lookup_reply/3 — what we would answer a DatabaseLookup with: a RouterInfo
 %% store, a LeaseSet store, or a search reply naming closer routers.
 lookup_reply(routerinfo, Key, Excluded) ->
     case i2p_netdb_srv:find(Key) of
         {ok, RI} -> {store_ri, RI};
-        not_found -> {search, i2p_netdb_srv:closest(Key, 4) -- Excluded}
+        not_found -> {search, i2p_netdb_srv:closest(Key, 8) -- Excluded}
     end;
 lookup_reply(leaseset, Key, Excluded) ->
     case i2p_netdb_srv:find_ls(Key) of
@@ -2108,13 +2569,13 @@ lookup_reply(leaseset, Key, Excluded) ->
                         not_found ->
                             case i2p_netdb_srv:find_ls_7(Key) of
                                 {ok, Bin7} -> {store_ls, {ls7, Bin7}};
-                                not_found -> {search, i2p_netdb_srv:closest(Key, 4) -- Excluded}
+                                not_found -> {search, i2p_netdb_srv:closest(Key, 8) -- Excluded}
                             end
                     end
             end
     end;
 lookup_reply(_AnyOrExploratory, Key, Excluded) ->
-    {search, i2p_netdb_srv:closest(Key, 4) -- Excluded}.
+    {search, i2p_netdb_srv:closest(Key, 8) -- Excluded}.
 
 -doc """
 Answer a tunnel-replied DatabaseLookup.
@@ -2212,26 +2673,186 @@ handle_db_search_reply(ConnPid, Transport, Body, State) ->
     case i2p_i2np:decode_db_search_reply(Body) of
         {ok, #{peers := PeerHashes}} ->
             FromHash = maps:get(our_hash, State),
-            lists:foreach(
-                fun(PeerHash) ->
-                    send_db_lookup(ConnPid, Transport, FromHash, PeerHash, routerinfo)
+            lists:foldl(
+                fun(PeerHash, S) ->
+                    {ok, S1} =
+                        send_db_lookup(ConnPid, Transport, FromHash, PeerHash, routerinfo, S),
+                    S1
                 end,
+                State,
                 PeerHashes
-            ),
-            State;
+            );
         error ->
             State
     end.
 
-send_db_lookup(ConnPid, Transport, FromHash, Key, LookupType) ->
+-doc """
+Send one DatabaseLookup to a peer over its connection.
+
+When the target router's published `router.version` is 0.9.46 or newer, the
+lookup carries the ECIESFlag (0.9.46+) with freshly generated reply keys
+(`t:i2p_i2np:db_lookup_ecies/0`), and the pair is registered in the pending
+table for `f:db_lookup_reply_unwrap/2` — otherwise the reply is left
+unencrypted, per the spec's "must only be set when sending to routers with
+version 0.9.46 or higher".
+
+Output: `{ok, State}` — the send plus the registration in one.
+""".
+-spec send_db_lookup(
+    pid(),
+    ntcp2 | ssu2,
+    i2p_crypto:hash(),
+    i2p_crypto:hash(),
+    i2p_i2np:lookup_type(),
+    map()
+) -> {ok, map()}.
+send_db_lookup(ConnPid, Transport, FromHash, Key, LookupType, State) ->
     Flags = lookup_type_to_flag(LookupType),
     LookupKey =
         case LookupType of
             exploratory -> FromHash;
             _ -> Key
         end,
-    Msg = i2p_i2np:db_lookup(LookupKey, FromHash, Flags, []),
-    send_i2np(ConnPid, Transport, Msg).
+    {Msg, EciesKeys} =
+        case conn_peer_hash(ConnPid, State) of
+            {PeerHash, _} ->
+                case ecies_reply_keys(PeerHash) of
+                    undefined ->
+                        {i2p_i2np:db_lookup(LookupKey, FromHash, Flags, []), undefined};
+                    Keys ->
+                        {
+                            i2p_i2np:db_lookup_ecies(LookupKey, FromHash, Flags, [], Keys),
+                            Keys
+                        }
+                end;
+            not_found ->
+                {i2p_i2np:db_lookup(LookupKey, FromHash, Flags, []), undefined}
+        end,
+    send_i2np(ConnPid, Transport, Msg),
+    {ok, register_pending_reply(EciesKeys, State)}.
+
+%% `t:i2p_i2np:db_lookup_ecies/0` for lookups sent to a peer with router.version
+%% >= 0.9.46, else `undefined`. A fresh pair of ECIES reply keys per lookup
+%% when it is set.
+-spec ecies_reply_keys(i2p_crypto:hash()) -> i2p_i2np:db_lookup_ecies() | undefined.
+ecies_reply_keys(PeerHash) ->
+    case i2p_netdb_srv:find(PeerHash) of
+        {ok, RI} ->
+            case i2p_netdb:version_number(RI) >= 16#946 of
+                true ->
+                    #{
+                        reply_key => crypto:strong_rand_bytes(32),
+                        reply_tag => crypto:strong_rand_bytes(8)
+                    };
+                false ->
+                    undefined
+            end;
+        not_found ->
+            undefined
+    end.
+
+%%%%%%% The 0.9.46 ECIESFlag on direct replies: the requester's receive path %%%%%%%
+
+-doc """
+Record the reply keys of a DatabaseLookup sent with the 0.9.46 ECIESFlag.
+
+Input: `Keys` — `t:i2p_i2np:db_lookup_ecies/0` for a lookup that set the
+flag, `undefined` for one that did not; `State` — the manager state.
+Output: the state with the (tag → key) pair added to the pending-reply
+table, or unchanged for `undefined`.
+""".
+-spec register_pending_reply(i2p_i2np:db_lookup_ecies() | undefined, map()) -> map().
+register_pending_reply(undefined, State) ->
+    State;
+register_pending_reply(#{reply_key := Key, reply_tag := Tag}, State) ->
+    Now = erlang:system_time(millisecond),
+    Table = maps:get(pending_ecies_replies, State, #{}),
+    maps:put(
+        pending_ecies_replies,
+        maps:put(Tag, #{key => Key, ts => Now}, prune_pending_replies(Table, Now)),
+        State
+    ).
+
+%% `prune_pending_replies/2` — drop entries past `?ECIES_REPLY_TTL_MS`, then
+%% the oldest beyond `?ECIES_REPLY_MAX`: lookups outpace replies under a
+%% flaky path, so the table must not grow without bound.
+-spec prune_pending_replies(map(), integer()) -> map().
+prune_pending_replies(Table, Now) ->
+    Pruned = maps:filter(fun(_Tag, #{ts := Ts}) -> Now - Ts < ?ECIES_REPLY_TTL_MS end, Table),
+    case maps:size(Pruned) >= ?ECIES_REPLY_MAX of
+        true ->
+            [{_Ts, Oldest} | _] = lists:sort([
+                {maps:get(ts, V), T}
+             || {T, V} <- maps:to_list(Pruned)
+            ]),
+            maps:remove(Oldest, Pruned);
+        false ->
+            Pruned
+    end.
+
+-doc """
+Open an incoming Garlic body as the encrypted reply to one of our lookups.
+
+Input: `GarlicBody` — the I2NP body of the incoming type-11 message (the
+`length(4) ‖ data` form of `i2p_i2np:garlic/1`); `State` — the manager state.
+Output: `{ok, Cloves, State1}` — the decoded clove set and the state with the
+reply tag spent — or `error` when the leading tag is not one we are waiting
+on or the frame does not open.
+""".
+-spec db_lookup_reply_unwrap(binary(), map()) -> {ok, [i2p_garlic:clove()], map()} | error.
+db_lookup_reply_unwrap(GarlicBody, State) ->
+    case i2p_i2np:decode_garlic(GarlicBody) of
+        {ok, #{data := Encrypted}} ->
+            case Encrypted of
+                <<Tag:8/binary, _/binary>> ->
+                    Table = maps:get(pending_ecies_replies, State, #{}),
+                    case maps:find(Tag, Table) of
+                        {ok, #{key := ReplyKey}} ->
+                            case i2p_garlic:unwrap_existing_session(Encrypted, ReplyKey, Tag) of
+                                {ok, Blocks} ->
+                                    {ok, i2p_garlic:extract_cloves(Blocks),
+                                        maps:put(
+                                            pending_ecies_replies, maps:remove(Tag, Table), State
+                                        )};
+                                error ->
+                                    error
+                            end;
+                        error ->
+                            error
+                    end;
+                _ ->
+                    error
+            end;
+        error ->
+            error
+    end.
+
+-doc """
+Dispatch an incoming Garlic message as the reply to one of our lookups.
+
+The requester side of the 0.9.46 ECIESFlag: when the frame opens, the
+wrapped DatabaseStore or DatabaseSearchReply rides the same paths as a
+direct answer — `f:handle_db_store/4` and `f:handle_db_search_reply/4`.
+Garlic that is not such a reply (the tag is not ours, or the frame does not
+open) goes to the tunnel manager as before.
+""".
+-spec handle_db_lookup_reply(pid(), ntcp2 | ssu2, i2p_i2np:i2np_message(), map()) -> map().
+handle_db_lookup_reply(ConnPid, Transport, Msg, State) ->
+    case db_lookup_reply_unwrap(maps:get(body, Msg), State) of
+        {ok, Cloves, State1} ->
+            case Cloves of
+                [#{type := 1, msg_id := MsgID, data := Body} | _] ->
+                    handle_db_store(ConnPid, MsgID, Body, State1);
+                [#{type := 3, data := Body} | _] ->
+                    handle_db_search_reply(ConnPid, Transport, Body, State1);
+                _ ->
+                    forward_to_tunnel(ConnPid, Msg, State),
+                    State
+            end;
+        error ->
+            forward_to_tunnel(ConnPid, Msg, State),
+            State
+    end.
 
 lookup_type_to_flag(any) -> i2p_i2np:lookup_type_any();
 lookup_type_to_flag(leaseset) -> i2p_i2np:lookup_type_leaseset();
@@ -2308,29 +2929,6 @@ sender_hash(ConnPid, State) ->
         not_found -> maps:get(our_hash, State)
     end.
 
-send_ls_store(ConnPid, Transport, Key, {ls2, LS}) ->
-    Data = i2p_leaset:to_binary(LS),
-    send_i2np(
-        ConnPid, Transport, i2p_i2np:db_store(Key, i2p_leaset:store_type(), 0, undefined, Data)
-    );
-send_ls_store(ConnPid, Transport, Key, {ls1, LS}) ->
-    Data = i2p_leaset_v1:to_binary(LS),
-    send_i2np(
-        ConnPid, Transport, i2p_i2np:db_store(Key, i2p_leaset_v1:store_type(), 0, undefined, Data)
-    );
-send_ls_store(ConnPid, Transport, Key, {ls5, Bin}) ->
-    send_i2np(
-        ConnPid, Transport, i2p_i2np:db_store(Key, 5, 0, undefined, Bin)
-    );
-send_ls_store(ConnPid, Transport, Key, {ls7, Bin}) ->
-    send_i2np(
-        ConnPid, Transport, i2p_i2np:db_store(Key, 7, 0, undefined, Bin)
-    ).
-
-send_search_reply(ConnPid, Transport, Key, PeerHashes, State) ->
-    Msg = i2p_i2np:db_search_reply(Key, PeerHashes, maps:get(our_hash, State)),
-    send_i2np(ConnPid, Transport, Msg).
-
 %% The two announcement modes: `plain` is the token-free self-announce sent to
 %% every peer we connect to; `floodfill` asks the floodfill for a
 %% DeliveryStatus acknowledgement back to us (direct reply, tunnel ID 0).
@@ -2366,20 +2964,55 @@ kick_floodfill_discovery(State) ->
             _ ->
                 Candidates0
         end,
-    lists:foreach(
-        fun(Hash) ->
-            case peer_status(Hash, State) of
-                none -> i2p_peer:lookup(Hash, exploratory);
-                _ -> ok
-            end
-        end,
-        Candidates
-    ),
-    State.
+    State1 = lists:foldl(fun discover/2, State, Candidates),
+    %% Publish our RouterInfo to the closest floodfills with reply tokens.
+    %% Discovery dials the floodfills but never announced us; without this a
+    %% freshly booted/reseeded router could wait for the 5-min refresh timer
+    %% before any floodfill stored it with a reply token, so remote peers could
+    %% not discover us in the meantime. `floodfill_publish/1` is a no-op under
+    %% `live_network = false` and when the NetDb has no eligible floodfill yet.
+    floodfill_publish(State1).
+
+%% A candidate is only useful if the manager can dial it. `f:lookup/2` queues
+%% against an existing peer config, and `f:find_peer_config/2` knows only the
+%% operator's seeds and routers already learned over a connection. A live router
+%% restarted against a populated NetDb with no seeds therefore had candidates it
+%% could never dial: the reseed worker skips a populated NetDb, so nothing else
+%% populated `known`, and the router sat idle with 75 RouterInfos on disk.
+%%
+%% `f:connect_to_hash/2` is the NetDb-aware dial path that publication already
+%% uses. Remembering the RouterInfo and starting the dial there leaves the
+%% queued exploratory lookup to `f:send_pending/4` when the connection is ready.
+discover(Hash, State) ->
+    case peer_status(Hash, State) of
+        none ->
+            State1 =
+                case find_peer_config(Hash, State) of
+                    undefined -> connect_to_hash(Hash, State);
+                    _ -> State
+                end,
+            ok = i2p_peer:lookup(Hash, exploratory),
+            State1;
+        _ ->
+            State
+    end.
 
 discovery_candidates(#{our_hash := OurHash, known := Known, seed_order := Seeds}) ->
-    Floodfills = i2p_netdb_srv:closest_floodfills(OurHash, 3, [OurHash]),
-    case Floodfills of
+    FloodfillN = discovery_floodfill_count(),
+    NonFloodfillN = discovery_non_floodfill_count(),
+    Floodfills = i2p_netdb_srv:closest_floodfills(OurHash, FloodfillN, [OurHash]),
+    NonFloodfills = i2p_netdb_srv:closest_non_floodfills(OurHash, NonFloodfillN, [OurHash]),
+    %% Probe both the closest eligible floodfills (the replication set) and the
+    %% closest non-floodfills (the exploratory set i2pd keeps for probing
+    %% regions of the keyspace floodfills do not cover), so a pass reaches
+    %% routers a floodfill-only selection never touches. Deduplicate in case a
+    %% hash appears in both sets.
+    Combined0 = Floodfills ++ [H || H <- NonFloodfills, not lists:member(H, Floodfills)],
+    %% Prefer routers we can dial directly when probing, so discovery does not
+    %% spend its candidate slots on firewalled peers reached only via
+    %% introducers. All candidates are retained as a fallback. See #5QNW2Y1.
+    Combined = prefer_directly_dialable_list(Combined0),
+    case Combined of
         [] ->
             %% **`seed_order`, not `known`.** This is the fallback for a router
             %% with no eligible floodfill in its NetDb, and the operator ranked
@@ -2387,10 +3020,10 @@ discovery_candidates(#{our_hash := OurHash, known := Known, seed_order := Seeds}
             %% instead would pick three at random, so `seed_order` is the
             %% ranking and `known` is only consulted for the RouterInfo.
             lists:sublist(
-                [Hash || Hash <- Seeds, dialable_in_known(Hash, Known)], 3
+                [Hash || Hash <- Seeds, dialable_in_known(Hash, Known)], 4
             );
         _ ->
-            Floodfills
+            Combined
     end.
 
 dialable_in_known(Hash, Known) ->
@@ -2408,12 +3041,168 @@ dialable_ri(RI) ->
                 i2p_router_info:ssu2_address_options(RI) =/= error
     end.
 
+%% A *directly* dialable router publishes a concrete address we can reach
+%% without introducer machinery: an NTCP2 address, or a published (non-
+%% firewalled) SSU2 address. Firewalled routers whose only SSU2 address is
+%% introducer-backed are still `dialable_ri/1` (they can be reached through a
+%% Charlie), but dialling them is slower and far more likely to time out, so
+%% dial selection prefers the directly dialable set and only falls back to the
+%% introducer-backed set when it has to. See #5QNW2Y1.
+-spec directly_dialable_ri(i2p_router_info:router_info()) -> boolean().
+directly_dialable_ri(RI) ->
+    case i2p_router_info:ntcp2_connector(RI) of
+        {ok, _} ->
+            true;
+        _ ->
+            i2p_identity:ssu2_preferred() andalso
+                case i2p_router_info:ssu2_address_options(RI) of
+                    {ok, #{published := true}} -> true;
+                    _ -> false
+                end
+    end.
+
+%% Sort a list of NetDb hashes so directly dialable routers come first and
+%% non-dialable routers are dropped. NetDb access is guarded so callers that
+%% run without the service (unit tests) keep the input order.
+-spec sort_dialable_candidates([i2p_crypto:hash()]) -> [i2p_crypto:hash()].
+sort_dialable_candidates(Hashes) ->
+    case whereis(i2p_netdb_srv) of
+        undefined ->
+            Hashes;
+        _ ->
+            Dialable = [H || H <- Hashes, dialable_hash(H)],
+            {Direct, Firewalled} = lists:partition(fun directly_dialable_hash/1, Dialable),
+            Direct ++ Firewalled
+    end.
+
+-spec dialable_hash(i2p_crypto:hash()) -> boolean().
+dialable_hash(Hash) ->
+    case i2p_netdb_srv:find(Hash) of
+        {ok, RI} -> dialable_ri(RI);
+        not_found -> false
+    end.
+
+-spec directly_dialable_hash(i2p_crypto:hash()) -> boolean().
+directly_dialable_hash(Hash) ->
+    case i2p_netdb_srv:find(Hash) of
+        {ok, RI} -> directly_dialable_ri(RI);
+        not_found -> false
+    end.
+
+-spec prefer_directly_dialable_list([i2p_crypto:hash()]) -> [i2p_crypto:hash()].
+prefer_directly_dialable_list(Hashes) ->
+    case whereis(i2p_netdb_srv) of
+        undefined ->
+            Hashes;
+        _ ->
+            {Direct, Rest} = lists:partition(fun directly_dialable_hash/1, Hashes),
+            Direct ++ Rest
+    end.
+
 %% App-env override for the boot kick delay; falls back to the default.
 %% Stays a case: reads application env, which is not guard-legal.
 discovery_kick_ms() ->
     case application:get_env(i2per, floodfill_discovery_delay_ms) of
         {ok, Ms} when is_integer(Ms), Ms >= 0 -> Ms;
         _ -> ?FLOODFILL_DISCOVERY_KICK_MS
+    end.
+
+exploration_delay_ms() ->
+    case application:get_env(i2per, peer_exploration_delay_ms) of
+        {ok, Ms} when is_integer(Ms), Ms >= 0 -> Ms;
+        _ -> ?PEER_EXPLORATION_DELAY_MS
+    end.
+
+exploration_interval_ms() ->
+    case application:get_env(i2per, peer_exploration_interval_ms) of
+        {ok, Ms} when is_integer(Ms), Ms >= 0 -> Ms;
+        _ -> ?PEER_EXPLORATION_INTERVAL_MS
+    end.
+
+%% Number of closest floodfills probed by one discovery pass. Overridable via
+%% app env `i2per` -> `discovery_floodfill_count`.
+discovery_floodfill_count() ->
+    case application:get_env(i2per, discovery_floodfill_count) of
+        {ok, N} when is_integer(N), N >= 0 -> N;
+        _ -> ?DISCOVERY_FLOODFILL_COUNT
+    end.
+
+%% Number of closest non-floodfills probed by one discovery pass. Overridable
+%% via app env `i2per` -> `discovery_non_floodfill_count`.
+discovery_non_floodfill_count() ->
+    case application:get_env(i2per, discovery_non_floodfill_count) of
+        {ok, N} when is_integer(N), N >= 0 -> N;
+        _ -> ?DISCOVERY_NON_FLOODFILL_COUNT
+    end.
+
+topup_delay_ms() ->
+    case application:get_env(i2per, peer_topup_delay_ms) of
+        {ok, Ms} when is_integer(Ms), Ms >= 0 -> Ms;
+        _ -> 0
+    end.
+
+topup_interval_ms() ->
+    case application:get_env(i2per, peer_topup_interval_ms) of
+        {ok, Ms} when is_integer(Ms), Ms >= 0 -> Ms;
+        _ -> ?PEER_TOPUP_INTERVAL_MS
+    end.
+
+%% Periodic NetDb exploration pass: re-run the boot floodfill discovery so a
+%% long-running router keeps queuing exploratory RouterInfo lookups toward
+%% eligible floodfills instead of sitting at its reseed bundle. Bounded by the
+%% three-floodfill candidate set and the peer manager's dial cap; a pass that
+%% finds no new candidate moves nothing.
+explore_netdb(State) ->
+    i2p_counters:add(netdb_explorations, 1),
+    i2p_log:debug(netdb_exploration, #{}),
+    kick_floodfill_discovery(State).
+
+hydrate_known(State) ->
+    case whereis(i2p_netdb_srv) of
+        undefined ->
+            State;
+        _ ->
+            RIs = i2p_netdb_srv:routers(),
+            lists:foldl(fun remember_ri/2, State, RIs)
+    end.
+
+peer_topup(State) ->
+    Peers = maps:get(peers, State),
+    ManagedCount = map_size(Peers),
+    case ManagedCount >= ?PEER_TOPUP_TARGET of
+        true ->
+            State;
+        false ->
+            OurHash = maps:get(our_hash, State),
+            case whereis(i2p_netdb_srv) of
+                undefined ->
+                    State;
+                _ ->
+                    NetDbHashes = i2p_netdb_srv:keys(),
+                    Candidates0 = [
+                        H
+                     || H <- NetDbHashes,
+                        H =/= OurHash,
+                        not maps:is_key(H, Peers)
+                    ],
+                    %% Prefer routers we can dial directly (published NTCP2 or
+                    %% published SSU2) over firewalled/introducer-backed ones,
+                    %% and drop routers with no dialable address at all, so a
+                    %% top-up pass does not spend its dial budget on peers that
+                    %% can only be reached through a Charlie (those dials time
+                    %% out far more often). See #5QNW2Y1.
+                    Candidates = sort_dialable_candidates(Candidates0),
+                    Batch = min(?PEER_TOPUP_BATCH, ?PEER_TOPUP_TARGET - ManagedCount),
+                    ToDial = lists:sublist(Candidates, Batch),
+                    lists:foldl(fun connect_to_hash/2, State, ToDial)
+            end
+    end.
+
+peer_topup_loop(State) ->
+    State1 = peer_topup(State),
+    case map_size(maps:get(peers, State1)) =:= map_size(maps:get(peers, State)) of
+        true -> State1;
+        false -> peer_topup_loop(State1)
     end.
 
 %% How long `connecting` is allowed to last.
@@ -2491,13 +3280,17 @@ send_pending(ConnPid, Transport, PeerHash, State) ->
     case maps:find(PeerHash, maps:get(pending, State)) of
         {ok, LookupTypes} ->
             FromHash = maps:get(our_hash, State),
-            lists:foreach(
-                fun(LookupType) ->
-                    send_db_lookup(ConnPid, Transport, FromHash, PeerHash, LookupType)
-                end,
-                LookupTypes
-            ),
-            State#{pending := maps:remove(PeerHash, maps:get(pending, State))};
+            State1 =
+                lists:foldl(
+                    fun(LookupType, S) ->
+                        {ok, S1} =
+                            send_db_lookup(ConnPid, Transport, FromHash, PeerHash, LookupType, S),
+                        S1
+                    end,
+                    State,
+                    LookupTypes
+                ),
+            State1#{pending := maps:remove(PeerHash, maps:get(pending, State))};
         error ->
             State
     end.

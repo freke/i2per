@@ -24,7 +24,7 @@ answer: this service is up, and the thing it reports on is not.
 
 -behaviour(gen_server).
 
--export([start_link/0, port/0]).
+-export([start_link/0, port/0, page_built/0]).
 
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2, code_change/3]).
 
@@ -80,13 +80,106 @@ code_change(_OldVsn, State, _Extra) ->
 
 %% %%%%% %%% Listener %%%%% %%%
 
+-doc """
+Whether the built Svelte app exists at the resolved static root.
+
+The page is a gitignored build artifact: `scripts/build-i2per-status-web.sh`
+skips it when pnpm/node are absent, which is exactly the OTP-compat job. In
+that environment a 404 from `/` means "not built", not "route missing", so a
+caller that would otherwise assert the page -- a test -- asks this first
+instead of re-deriving the directory.
+""".
+-spec page_built() -> boolean().
+page_built() ->
+    filelib:is_regular(filename:join(static_root(), "index.html")).
+
 routes() ->
+    Static = static_root(),
+    Index = filename:join(Static, "index.html"),
+    Assets = filename:join(Static, "assets"),
     cowboy_router:compile([
         {'_', [
-            {"/", i2per_status_page, []},
-            {"/status.json", i2per_status_json, []}
+            {"/status.json", i2per_status_json, []},
+            {"/events", i2per_status_sse, []},
+            {"/api/status.json", i2per_status_json, []},
+            {"/api/events", i2per_status_sse, []},
+            {"/assets/[...]", cowboy_static, {dir, Assets, []}},
+            {"/favicon.svg", cowboy_static, {file, filename:join(Static, "favicon.svg"), []}},
+            {"/icons.svg", cowboy_static, {file, filename:join(Static, "icons.svg"), []}},
+            {"/", cowboy_static, {file, Index, []}}
         ]}
     ]).
+
+%% Resolve the directory holding the built Svelte app. Operators may override
+%% with `{i2per_status, static_dir, Path}`; otherwise it is derived from the
+%% application's lib directory so it works regardless of the process cwd (CT
+%% runs are not guaranteed a particular working directory).
+%%
+%% **The lib directory, not this module's beam path.** `code:which/1` answers
+%% `cover_compiled` under CT coverage, which has no directory to climb from and
+%% left the static routes pointing at a path relative to CT's per-case cwd —
+%% every page request answered 404 while `/status.json` kept working. The way
+%% i2per finds its built app must not depend on whether coverage is on.
+static_root() ->
+    case static_dir_from_env() of
+        {ok, Dir} ->
+            Dir;
+        undefined ->
+            case dist_in_priv() of
+                {ok, Dir} -> Dir;
+                error -> find_dist()
+            end
+    end.
+
+dist_in_priv() ->
+    case code:priv_dir(i2per_status) of
+        {error, _} ->
+            error;
+        Priv ->
+            Candidate = filename:join(Priv, "web/dist"),
+            case filelib:is_dir(Candidate) of
+                true -> {ok, Candidate};
+                false -> error
+            end
+    end.
+
+static_dir_from_env() ->
+    Names = [static_dir, dist_dir, web_root, static_root, web_dir],
+    find_env(Names).
+
+find_env([]) ->
+    undefined;
+find_env([Name | Rest]) ->
+    case application:get_env(i2per_status, Name) of
+        {ok, Dir} when is_list(Dir) -> {ok, Dir};
+        {ok, Dir} when is_binary(Dir) -> {ok, binary_to_list(Dir)};
+        _ -> find_env(Rest)
+    end.
+
+%% Climb from the application's lib directory to the repository root. The
+%% answer is checked at every level including the root, and it is absolute: a
+%% relative path would be resolved against CT's working directory, where the
+%% built app is not.
+find_dist() ->
+    case code:lib_dir(i2per_status) of
+        {error, _} ->
+            filename:absname(filename:join(["apps", "i2per_status", "web", "dist"]));
+        LibDir ->
+            climb(LibDir)
+    end.
+
+climb(Dir) ->
+    Candidate = filename:join([Dir, "apps", "i2per_status", "web", "dist"]),
+    case filelib:is_dir(Candidate) of
+        true ->
+            Candidate;
+        false ->
+            Parent = filename:dirname(Dir),
+            case Parent =:= Dir of
+                true -> filename:absname(filename:join(["apps", "i2per_status", "web", "dist"]));
+                false -> climb(Parent)
+            end
+    end.
 
 %% Bind the socket. A lingering instance under the same name is replaced, which
 %% is what a previous application instance that was not shut down cleanly leaves

@@ -148,6 +148,63 @@ result_matrix_test() ->
     %% still a punch that did not deliver.
     ?assertEqual({introducer_only, punch_not_delivered}, i2p_peertest:result(accept, false, true)).
 
+%% Charlie's Address block in message 7 is the outside view of our endpoint;
+%% the PeerTest block alongside it echoes what *we* asserted, which may be a
+%% private or wrong port. Discovery must read the Address block only.
+observed_address_uses_the_address_block_test() ->
+    Ip = <<198, 51, 100, 7>>,
+    Blocks = [
+        {peertest, 7, 0, 0, <<>>, 2, 1, 2, 40000, <<10, 0, 0, 1>>, <<>>},
+        {address, 49657, Ip}
+    ],
+    ?assertEqual({ok, Ip, 49657}, i2p_peertest:observed_address(Blocks, ipv4)).
+
+observed_address_rejects_the_wrong_family_test() ->
+    Ip6 = <<0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1>>,
+    ?assertEqual(none, i2p_peertest:observed_address([{address, 40000, Ip6}], ipv4)),
+    ?assertEqual(
+        none,
+        i2p_peertest:observed_address([{address, 40000, <<1, 2, 3, 4>>}], ipv6)
+    ).
+
+%% A privileged or zero port is not an SSU2 listener and is refused at the
+%% codec boundary, before it can reach the published RouterInfo.
+observed_address_rejects_a_privileged_port_test() ->
+    ?assertEqual(none, i2p_peertest:observed_address([{address, 80, <<1, 2, 3, 4>>}], ipv4)),
+    ?assertEqual(none, i2p_peertest:observed_address([{address, 0, <<1, 2, 3, 4>>}], ipv4)).
+
+observed_address_requires_a_well_formed_block_test() ->
+    ?assertEqual(none, i2p_peertest:observed_address([], ipv4)),
+    ?assertEqual(
+        none,
+        i2p_peertest:observed_address(
+            [{peertest, 7, 0, 0, <<>>, 2, 1, 2, 40000, <<1, 2, 3, 4>>, <<>>}], ipv4
+        )
+    ),
+    ?assertEqual(none, i2p_peertest:observed_address([{address, 40000, <<1, 2, 3>>}], ipv4)).
+
+%% The same Address block on an ordinary Data packet has no peer-test family
+%% hint: the IP length is the family. This is the shape i2pd's path probes send.
+observed_endpoint_detects_family_from_ip_length_test() ->
+    Ip4 = <<198, 51, 100, 7>>,
+    Ip6 = <<32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1>>,
+    ?assertEqual(
+        {ok, ipv4, Ip4, 49657},
+        i2p_peertest:observed_endpoint([
+            {path_challenge, <<1, 2, 3, 4, 5, 6, 7, 8>>}, {address, 49657, Ip4}
+        ])
+    ),
+    ?assertEqual(
+        {ok, ipv6, Ip6, 40000},
+        i2p_peertest:observed_endpoint([{address, 40000, Ip6}, {path_response, <<1>>}])
+    ).
+
+observed_endpoint_ignores_unusable_blocks_test() ->
+    ?assertEqual(none, i2p_peertest:observed_endpoint([])),
+    ?assertEqual(none, i2p_peertest:observed_endpoint([{path_challenge, <<1>>}])),
+    ?assertEqual(none, i2p_peertest:observed_endpoint([{address, 80, <<1, 2, 3, 4>>}])),
+    ?assertEqual(none, i2p_peertest:observed_endpoint([{address, 40000, <<1, 2, 3>>}])).
+
 %% The typed vocabulary the widened result draws from: the ladder's rungs and
 %% the chain's reasons, exported so the status view and any alert on it keep
 %% their type safety (the settled decision's rejection of free-form text).

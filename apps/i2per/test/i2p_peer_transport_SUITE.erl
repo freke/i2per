@@ -27,12 +27,14 @@
     transport_ssu2_when_available/1,
     transport_enable_udp_serves_but_dials_ntcp2/1,
     transport_falls_back_to_ntcp2/1,
+    local_loopback_ssu2_is_refused_before_a_session_starts/1,
     ssu2_park_on_a_dead_port_is_reported_with_its_reason/1,
     ssu2_park_separates_silence_from_a_wrong_answer/1,
     a_peer_parked_on_ssu2_reports_ssu2_not_ntcp2/1,
     a_wedged_dial_is_released_by_its_deadline/1,
     one_stalled_connection_does_not_stop_the_others/1,
-    dead_peer_backs_off_then_recovers/1
+    dead_peer_backs_off_then_recovers/1,
+    a_remote_close_disconnects_the_peer/1
 ]).
 
 -include_lib("eunit/include/eunit.hrl").
@@ -99,12 +101,14 @@ all() ->
         transport_ssu2_when_available,
         transport_enable_udp_serves_but_dials_ntcp2,
         transport_falls_back_to_ntcp2,
+        local_loopback_ssu2_is_refused_before_a_session_starts,
         ssu2_park_on_a_dead_port_is_reported_with_its_reason,
         ssu2_park_separates_silence_from_a_wrong_answer,
         a_peer_parked_on_ssu2_reports_ssu2_not_ntcp2,
         a_wedged_dial_is_released_by_its_deadline,
         one_stalled_connection_does_not_stop_the_others,
-        dead_peer_backs_off_then_recovers
+        dead_peer_backs_off_then_recovers,
+        a_remote_close_disconnects_the_peer
     ].
 
 %% ---------------------------------------------------------------------------
@@ -202,6 +206,8 @@ arm_ssu2(transport_ntcp2_when_remote_is_ntcp2_only) ->
 arm_ssu2(transport_ssu2_when_available) ->
     application:set_env(?APP, ssu2, prefer_udp);
 arm_ssu2(transport_falls_back_to_ntcp2) ->
+    application:set_env(?APP, ssu2, prefer_udp);
+arm_ssu2(local_loopback_ssu2_is_refused_before_a_session_starts) ->
     application:set_env(?APP, ssu2, prefer_udp);
 arm_ssu2(ssu2_park_on_a_dead_port_is_reported_with_its_reason) ->
     application:set_env(?APP, ssu2, prefer_udp);
@@ -360,6 +366,45 @@ transport_falls_back_to_ntcp2(_Config) ->
         {store, _} = recv_db_store(CB),
         await_peer_status(BHash, connected, ?FALLBACK_LEG_MS div ?POLL_MS),
         ?assertEqual(1, counter(ssu2_dials_parked) - Before),
+        #{status := connected, transport := ntcp2} = peer_status(BHash),
+        i2p_peer:stop()
+    after
+        i2p_ntcp2_listener:stop(LB),
+        i2p_ssu2_listener:stop(AL)
+    end.
+
+%% The defect behind #G6VD536: this router's SSU2 listener is bound to loopback,
+%% so the kernel refuses every datagram it addresses to a non-loopback peer with
+%% `einval`. Before the fix that refusal was discarded, the handshake spent its
+%% whole retransmit budget retrying into the same wall, and the peer parked as
+%% `{handshake_timeout, session_request}` -- indistinguishable from a remote that
+%% never answered.
+%%
+%% The remote here has a live NTCP2 listener on loopback and an SSU2 address on a
+%% non-loopback literal that nothing could ever answer. The dial must not spawn a
+%% session at all: it parks immediately, naming the bind host that cannot source
+%% the datagram, and falls through to NTCP2. Because the guard runs before the
+%% first retransmit, the case does not need `arm_handshake/1` -- a reintroduced
+%% bug would spend the default budget and fail on the park reason, not on a timing
+%% window this case gave it.
+local_loopback_ssu2_is_refused_before_a_session_starts(_Config) ->
+    {A, B, _C} = trio(),
+    {AL, APort} = ssu2_listener(A),
+    {ok, LB} = i2p_ntcp2_listener:listen(0, B, self()),
+    try
+        ALocal = ssu2_local(A, i2p_ct_helpers:free_port(), APort),
+        BRI = ssu2_ri_at_hosts(
+            listen_port(LB), <<"10.0.0.1">>, i2p_ct_helpers:free_port(), B
+        ),
+        BHash = i2p_router_info:hash(BRI),
+        start_peer(ALocal, [BRI]),
+        Events = i2p_ct_helpers:events_from(fun() ->
+            ok = i2p_peer:lookup(BHash, exploratory),
+            await_peer_status(BHash, connected)
+        end),
+        ?assertEqual(
+            [{local_address_unroutable, <<"127.0.0.1">>}], park_reasons(Events)
+        ),
         #{status := connected, transport := ntcp2} = peer_status(BHash),
         i2p_peer:stop()
     after
@@ -982,6 +1027,37 @@ dead_peer_backs_off_then_recovers(_Config) ->
     i2p_ntcp2_listener:stop(LD).
 
 %% ---------------------------------------------------------------------------
+%% A remote close is a routine session end. The peer manager must still mark
+%% the peer disconnected through its monitor, even though the connection now
+%% exits cleanly rather than with a crash reason.
+%% ---------------------------------------------------------------------------
+
+a_remote_close_disconnects_the_peer(_Config) ->
+    {A, B, _C} = trio(),
+    {ok, LB} = i2p_ntcp2_listener:listen(0, B, self()),
+    try
+        BRI = ri_at(listen_port(LB), B),
+        BHash = i2p_router_info:hash(BRI),
+        start_peer(local(A, 4668), [BRI]),
+        ok = i2p_peer:lookup(BHash, exploratory),
+        %% The listener's owner is this process, so the bob-side connection is
+        %% available here and stopping it closes the socket under alice.
+        {CB, {lookup, _}} = await_frame(),
+        {store, _} = recv_db_store(CB),
+        await_peer_status(BHash, connected),
+        #{status := connected, transport := ntcp2} = peer_status(BHash),
+        Events = i2p_ct_helpers:events_from(fun() ->
+            ok = i2p_ntcp2_conn:stop(CB),
+            await_peer_status(BHash, backoff)
+        end),
+        ?assert(lists:member({peer_disconnected, BHash}, Events)),
+        #{status := backoff} = peer_status(BHash),
+        i2p_peer:stop()
+    after
+        i2p_ntcp2_listener:stop(LB)
+    end.
+
+%% ---------------------------------------------------------------------------
 %% Transport-suite helpers. Wire receipts use `m:i2p_ct_helpers:wait_msg/2`.
 %% ---------------------------------------------------------------------------
 
@@ -1058,6 +1134,22 @@ ssu2_ri_at(
     Addrs = [
         i2p_router_info:ntcp2_address(<<"127.0.0.1">>, NTCP2Port, Pub, IV),
         i2p_router_info:ssu2_address(<<"127.0.0.1">>, SSU2Port, Pub, intro_key(N))
+    ],
+    Opts = #{<<"netId">> => <<"2">>, <<"router.version">> => <<"0.9.74">>},
+    i2p_router_info:build(Identity, now_ms(), Addrs, Opts, Seed).
+
+%% As `f:ssu2_ri_at/3` but with the SSU2 host chosen by the case, so a dial can be
+%% pointed at a non-loopback remote while its NTCP2 fallback stays reachable on
+%% loopback. Used by `local_loopback_ssu2_is_refused_before_a_session_starts/1`.
+ssu2_ri_at_hosts(
+    NTCP2Port,
+    SSU2Host,
+    SSU2Port,
+    #{identity := Identity, static_pub := Pub, iv := IV, seed := Seed} = N
+) ->
+    Addrs = [
+        i2p_router_info:ntcp2_address(<<"127.0.0.1">>, NTCP2Port, Pub, IV),
+        i2p_router_info:ssu2_address(SSU2Host, SSU2Port, Pub, intro_key(N))
     ],
     Opts = #{<<"netId">> => <<"2">>, <<"router.version">> => <<"0.9.74">>},
     i2p_router_info:build(Identity, now_ms(), Addrs, Opts, Seed).
