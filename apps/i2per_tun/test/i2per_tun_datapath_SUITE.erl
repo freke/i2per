@@ -4,7 +4,9 @@
 Privileged end-to-end TUN datapath case (epiq 091VYQC, item 2).
 
 Skipped by default: opening `/dev/net/tun` needs CAP_NET_ADMIN. Enable with
-`I2PER_TUN_PRIVILEGED=1` in the environment. Outside the smoke tier.
+`I2PER_TUN_PRIVILEGED=1` in the environment, or run `just tun-privileged`,
+which grants it in a throwaway user+net namespace; the gate uses that recipe
+so this suite actually runs instead of skipping forever.
 """.
 
 -include_lib("common_test/include/ct.hrl").
@@ -24,10 +26,12 @@ init_per_suite(Config) ->
     end.
 
 destructor_cancels_armed_select(_Config) ->
-    %% Stress the destructor race: create a resource, arm it, drop all
-    %% references and force collection without an explicit stop/1, so the
-    %% destructor runs while a select is still armed. Repeat many times; any
-    %% crash or leaked fd surfaces as a failure or a later open failure.
+    %% Stress the owner-exit path: create a resource, arm it, drop all
+    %% references and exit without an explicit stop/1. An armed select keeps
+    %% its resource (and so the fd) alive until it is stopped, so the NIF
+    %% monitors the arming process and its down callback tears the select
+    %% down. Repeat many times; any crash or leaked fd surfaces as a failure
+    %% or a later open failing with ebusy.
     N = 200,
     lists:foreach(
         fun(_) ->
