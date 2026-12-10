@@ -30,6 +30,7 @@
     local_loopback_ssu2_is_refused_before_a_session_starts/1,
     ssu2_park_on_a_dead_port_is_reported_with_its_reason/1,
     ssu2_park_separates_silence_from_a_wrong_answer/1,
+    ssu2_park_reports_a_retry_rejection/1,
     a_peer_parked_on_ssu2_reports_ssu2_not_ntcp2/1,
     a_wedged_dial_is_released_by_its_deadline/1,
     one_stalled_connection_does_not_stop_the_others/1,
@@ -104,6 +105,7 @@ all() ->
         local_loopback_ssu2_is_refused_before_a_session_starts,
         ssu2_park_on_a_dead_port_is_reported_with_its_reason,
         ssu2_park_separates_silence_from_a_wrong_answer,
+        ssu2_park_reports_a_retry_rejection,
         a_peer_parked_on_ssu2_reports_ssu2_not_ntcp2,
         a_wedged_dial_is_released_by_its_deadline,
         one_stalled_connection_does_not_stop_the_others,
@@ -212,6 +214,8 @@ arm_ssu2(local_loopback_ssu2_is_refused_before_a_session_starts) ->
 arm_ssu2(ssu2_park_on_a_dead_port_is_reported_with_its_reason) ->
     application:set_env(?APP, ssu2, prefer_udp);
 arm_ssu2(ssu2_park_separates_silence_from_a_wrong_answer) ->
+    application:set_env(?APP, ssu2, prefer_udp);
+arm_ssu2(ssu2_park_reports_a_retry_rejection) ->
     application:set_env(?APP, ssu2, prefer_udp);
 arm_ssu2(a_peer_parked_on_ssu2_reports_ssu2_not_ntcp2) ->
     application:set_env(?APP, ssu2, prefer_udp);
@@ -559,6 +563,36 @@ ssu2_park_separates_silence_from_a_wrong_answer(_Config) ->
         i2p_ssu2_listener:stop(AL)
     end.
 
+%% A Retry granting no token is the responder refusing the dial, and its
+%% Termination block says why -- here 19, connection limits, the refusal the
+%% live network actually sent (#VG3CAM1). It used to be fed to the
+%% SessionCreated decoder because only a non-zero token was handled, so a
+%% refusal exited `{protocol_error, created_decode}`: a crash report for
+%% routine peer behaviour, and the reason thrown away. The park reason now
+%% carries the peer's own Termination code.
+ssu2_park_reports_a_retry_rejection(_Config) ->
+    {A, B, _C} = trio(),
+    {AL, APort} = ssu2_listener(A),
+    {ok, LB} = i2p_ntcp2_listener:listen(0, B, self()),
+    Answerer = retry_rejection(intro_key(B)),
+    {_AnswererPid, _AnswererSock, AnswererPort} = Answerer,
+    try
+        ALocal = ssu2_local(A, i2p_ct_helpers:free_port(), APort),
+        BRI = ssu2_ri_at(listen_port(LB), AnswererPort, B),
+        BHash = i2p_router_info:hash(BRI),
+        start_peer(ALocal, [BRI]),
+        Events = i2p_ct_helpers:events_from(fun() ->
+            ok = i2p_peer:lookup(BHash, exploratory),
+            await_peer_status(BHash, connected, 1600)
+        end),
+        ?assertEqual([{retry_rejected, 19}], park_reasons(Events)),
+        i2p_peer:stop()
+    after
+        retry_rejection_stop(Answerer),
+        i2p_ntcp2_listener:stop(LB),
+        i2p_ssu2_listener:stop(AL)
+    end.
+
 %% --------------------------------------------------------------------------
 %% What the read API says *while* a dial is parked
 %% --------------------------------------------------------------------------
@@ -806,6 +840,68 @@ wrong_answer_stop({Pid, _Sock, _Port}) ->
     receive
         {wrong_answer_stopped, Pid} -> ok
     end.
+
+%% A UDP endpoint that answers every SessionRequest the way i2pd does when it
+%% is at its connection limit: a Retry with a zero token and a Termination
+%% block (reason 19). The Retry is masked under this endpoint's own intro key,
+%% as the responder masks it, and reaches the waiting session through the
+%% listener's pending-by-source-endpoint route.
+retry_rejection(RemoteIntroKey) ->
+    Owner = self(),
+    Pid = spawn_link(fun() -> retry_rejection_open(Owner, RemoteIntroKey) end),
+    receive
+        {retry_rejection_ready, Sock, Port} -> {Pid, Sock, Port}
+    end.
+
+retry_rejection_open(Owner, RemoteIntroKey) ->
+    {ok, Sock} = gen_udp:open(0, [binary, {active, once}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(Sock),
+    Owner ! {retry_rejection_ready, Sock, Port},
+    retry_rejection_loop(Sock, RemoteIntroKey, 0).
+
+retry_rejection_stop({Pid, _Sock, _Port}) ->
+    Pid ! {retry_rejection_stop, self()},
+    receive
+        {retry_rejection_stopped, Pid} -> ok
+    end.
+
+%% Answer the *second* SessionRequest, not the first. The dialer monitors the
+%% session only after `start_session/1` returns, and a reply racing that
+%% monitor makes the DOWN reason `noproc` instead of the session's own exit --
+%% a lost reason, not a behaviour. The retransmit is a second datagram the
+%% dialer sends anyway, so waiting for it removes the race without a sleep.
+retry_rejection_loop(Sock, RemoteIntroKey, Seen) ->
+    receive
+        {udp, Sock, IP, Port, Datagram} ->
+            case Seen of
+                0 ->
+                    ok;
+                _ ->
+                    Reply = zero_token_retry(Datagram, RemoteIntroKey),
+                    ok = gen_udp:send(Sock, IP, Port, Reply)
+            end,
+            ok = inet:setopts(Sock, [{active, once}]),
+            retry_rejection_loop(Sock, RemoteIntroKey, Seen + 1);
+        {retry_rejection_stop, Owner} ->
+            gen_udp:close(Sock),
+            Owner ! {retry_rejection_stopped, self()}
+    end.
+
+%% Mirror the request's connection IDs into the Retry: the requester's source
+%% becomes the Retry's destination and the responder's source its source.
+zero_token_retry(Datagram, RemoteIntroKey) ->
+    {ok,
+        <<DstConnId:64, _Num:32, _Type:8, _Ver:8, _NetId:8, _Zero:8, SrcConnId:64, _Tok:64,
+            _/binary>>} = i2p_ssu2:open_long(Datagram, RemoteIntroKey, RemoteIntroKey),
+    {ok, Packet} = i2p_ssu2:encode_retry(
+        RemoteIntroKey,
+        16#01020304,
+        SrcConnId,
+        DstConnId,
+        0,
+        [{datetime, 1700000000}, {termination, 0, 19, <<>>}]
+    ),
+    Packet.
 
 wrong_answer_loop(Sock, RemoteIntroKey, LocalIntroKey) ->
     receive

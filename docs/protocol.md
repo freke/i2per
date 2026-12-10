@@ -186,7 +186,7 @@ packet
 
 | Field | Size | Description |
 |-------|------|-------------|
-| Cost | 1 byte | NTCP2 published = 3; non-published = 14 |
+| Cost | 1 byte | NTCP2: published = 3, non-published = 14. SSU2: direct = 8, non-published = 15 (i2pd's `COST_*`) |
 | Expiration | 8 bytes | Big-endian ms; 0 means no expiry |
 | Style length | 1 byte | Length of the transport style string |
 | Style | N bytes | Transport name, e.g. `NTCP2`, `SSU2`, `HTTP` |
@@ -201,7 +201,15 @@ For a published NTCP2 address the options are:
 | `i` | 16-byte IV, I2P Base64 (24 chars) |
 | `s` | 32-byte X25519 static public key, I2P Base64 (44 chars) |
 | `v` | `2` |
-| `caps` | Address capability flag: `4` (IPv4) or `6` (IPv6), derived from the host |
+
+There is no `caps` option in this form: i2pd writes `caps` only on a
+non-published address, and the family is carried by `host`.
+
+A published SSU2 address uses cost `8` and carries `caps` as the transport
+capability letters `B` (peer test) and `C` (introducer), plus `host`, `port`,
+`i` (32-byte introduction key), `s` and `v=2`; the family comes from `host`.
+Its non-published introducer form uses cost `15`, family `caps` (`4`/`6`),
+no `host`/`port`, and indexed `ih<i>`/`itag<i>`/`iexp<i>` options.
 
 A firewalled client uses a non-published NTCP2 address instead. Its wire
 record has cost `14`, expiration `0`, style `NTCP2`, and only these options:
@@ -279,8 +287,9 @@ The local router composes its `caps` in `m:i2p_identity:build_local/4`:
   local boot.
 - **Floodfill** — `f` appended when `m:i2p_floodfill:is_floodfill/0` is true.
 
-Example values: `RL` (reachable/non-floodfill), `RLf` (reachable floodfill),
-`UL` (firewalled/non-published non-floodfill).
+Example values: `LR` (reachable/non-floodfill), `LfR` (reachable floodfill),
+`LU` (firewalled/non-published non-floodfill). The order matches i2pd's
+writer: bandwidth class, then `f`, then the reachability flag.
 
 **Validation** (mirrors i2pd `ReadFromBuffer`): the structure must parse, the
 timestamp must be non-zero, `netId` must equal 2, `router.version` must be
@@ -812,6 +821,13 @@ for the TLV sequence, and `extract_cloves/1` for the clove blocks.
 Each GarlicClove contains delivery instructions, an I2NP message, and
 metadata. Inside a garlic message the I2NP messages use the **short**
 NTCP2 header (type + msg\_id + expiration), not the standard 16-byte header.
+
+There is **no size field inside the clove**. The enclosing `GARLIC_CLOVE` TLV
+block (type 11) carries a 2-byte size for the whole clove, and the I2NP body
+runs to the end of that block. This matches the ECIES spec ("The I2NP message
+header is 9 bytes, with an identical format to that used in NTCP2") and i2pd's
+`CreateGarlicClove`/`HandleECIESx25519GarlicClove`, which read and write
+exactly those 9 bytes before the body.
 
 | Field | Size | Description |
 |-------|------|-------------|

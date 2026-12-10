@@ -82,6 +82,14 @@ CI refuses a tag that disagrees.
 
 ### Fixed
 
+- An SSU2 dial that the responder refused with a zero-token Retry (its
+  Termination block carrying the reason; 19 is connection limits) was handed
+  to the SessionCreated decoder and died `{protocol_error, created_decode}`:
+  a crash report for routine peer behaviour, with the peer's reason thrown
+  away. The refusal is now recognised, the park reason carries the peer's
+  Termination code, and a real decode failure names the stage it failed at
+  (#VG3CAM1).
+
 - Tunnel builds on a firewalled router could never complete: the nearest hop
   (and the OBEP under the direct reply fallback) must hand the build reply to
   us directly, and with no session to us it drops the message, because our

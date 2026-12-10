@@ -163,6 +163,11 @@ decode_delivery(_) ->
 
 %%%%%%% Short ECIES Clove %%%%%%%
 
+%% The inner I2NP header is the 9-byte short form (type, msg_id, expiration);
+%% there is deliberately no size field: the enclosing GARLIC_CLOVE TLV block's
+%% 2-byte size delimits the clove (ECIES spec, Garlic Clove section; i2pd's
+%% ECIESX25519AEADRatchetSession::CreateGarlicClove writes the same layout).
+
 -doc "Encode a single ECIES garlic clove to binary.".
 -spec encode_clove(clove()) -> binary().
 encode_clove(#{

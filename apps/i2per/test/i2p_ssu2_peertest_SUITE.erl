@@ -900,6 +900,7 @@ auto_selected_charlie_publishes_external_address(_Config) ->
         %% state rather than only on the predicate that ended the wait.
         {ok, Host, AlicePort} = published_ssu2_endpoint(Peer),
         {ok, Host, AlicePort} = published_ri_endpoint(Peer),
+        assert_i2pd_published_form(Peer),
         assert_charlie_flow_counters(Before, i2p_counters:snapshot())
     after
         publication_stop(Ctx)
@@ -1839,6 +1840,21 @@ published_ri_endpoint(Peer) ->
         {ok, #{published := true, host := Host, port := Port}} -> {ok, Host, Port};
         Other -> Other
     end.
+
+%% The RouterInfo read back from the signed wire must use i2pd's published
+%% address forms, not merely carry the right endpoint: NTCP2 cost 3 with no
+%% `caps` option, SSU2 cost 8 (i2pd COST_SSU2_DIRECT) with caps `BC`.
+assert_i2pd_published_form(Peer) ->
+    #{local := #{ri := RI}} = sys:get_state(Peer),
+    {ok, Decoded} = i2p_router_info:parse(i2p_router_info:to_binary(RI)),
+    Addresses = i2p_router_info:addresses(Decoded),
+    [NTCP2] = [A || A <- Addresses, maps:get(transport, A) =:= <<"NTCP2">>],
+    3 = maps:get(cost, NTCP2),
+    false = maps:is_key(<<"caps">>, maps:get(options, NTCP2)),
+    [SSU2] = [A || A <- Addresses, maps:get(transport, A) =:= <<"SSU2">>],
+    8 = maps:get(cost, SSU2),
+    <<"BC">> = maps:get(<<"caps">>, maps:get(options, SSU2)),
+    ok.
 
 %% Like `peer_local/0`, but the published SSU2 address advertises `Port` —
 %% so a selection fixture can point a candidate at a dead endpoint.

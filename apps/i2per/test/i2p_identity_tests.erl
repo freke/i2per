@@ -178,7 +178,7 @@ boot_private_host_publishes_nonpublished_ssu2_test() ->
             ],
             ?assertMatch([_], SSU2s),
             [Addr] = SSU2s,
-            ?assertEqual(14, maps:get(cost, Addr)),
+            ?assertEqual(15, maps:get(cost, Addr)),
             Opts = maps:get(options, Addr),
             ?assertEqual(undefined, maps:get(<<"host">>, Opts, undefined)),
             ?assertEqual(undefined, maps:get(<<"port">>, Opts, undefined)),
@@ -269,6 +269,43 @@ promotion_from_nonpublished_boot_address_test() ->
         end
     ).
 
+%% After external-address discovery the address list must have i2pd's
+%% published wire form: NTCP2 cost 3 with no `caps` option, SSU2 cost 8
+%% (COST_SSU2_DIRECT) with caps `BC` (peer test + introducer). A regression here
+%% is exactly what KG7ZZTZ exists to catch.
+discovered_addresses_match_i2pd_published_form_test() ->
+    with_env(
+        [{transports, [ntcp2, ssu2]}, {ssu2, enable_udp}, {published_host, undefined}],
+        fun() ->
+            Id = new_identity_file(),
+            Local = i2p_identity:build_local(
+                Id, <<"192.168.11.23">>, 39443, maps:get(sign_seed, Id)
+            ),
+            Promoted = i2p_identity:rebuild_with_published_address(
+                Local, <<"203.0.113.7">>, 40000
+            ),
+            RI = maps:get(ri, Promoted),
+            [NTCP2] = [
+                A
+             || A <- i2p_router_info:addresses(RI), maps:get(transport, A) =:= <<"NTCP2">>
+            ],
+            ?assertMatch(#{cost := 3}, NTCP2),
+            N = maps:get(options, NTCP2),
+            ?assertEqual(<<"203.0.113.7">>, maps:get(<<"host">>, N)),
+            ?assertEqual(<<"39443">>, maps:get(<<"port">>, N)),
+            ?assertEqual(false, maps:is_key(<<"caps">>, N)),
+            [SSU2] = [
+                A
+             || A <- i2p_router_info:addresses(RI), maps:get(transport, A) =:= <<"SSU2">>
+            ],
+            ?assertMatch(#{cost := 8}, SSU2),
+            S = maps:get(options, SSU2),
+            ?assertEqual(<<"203.0.113.7">>, maps:get(<<"host">>, S)),
+            ?assertEqual(<<"40000">>, maps:get(<<"port">>, S)),
+            ?assertEqual(<<"BC">>, maps:get(<<"caps">>, S))
+        end
+    ).
+
 set_ssu2_introducers_toggles_address_form_test() ->
     with_env(
         [{transports, [ntcp2, ssu2]}, {ssu2, enable_udp}, {published_host, undefined}],
@@ -285,7 +322,7 @@ set_ssu2_introducers_toggles_address_form_test() ->
                 A
              || A <- i2p_router_info:addresses(RI), maps:get(transport, A) =:= <<"SSU2">>
             ],
-            ?assertEqual(14, maps:get(cost, Addr)),
+            ?assertEqual(15, maps:get(cost, Addr)),
             Opts = maps:get(options, Addr),
             ?assertEqual(undefined, maps:get(<<"host">>, Opts, undefined)),
             ?assertEqual(undefined, maps:get(<<"port">>, Opts, undefined)),

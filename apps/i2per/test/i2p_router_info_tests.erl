@@ -86,15 +86,16 @@ ntcp2_address_wire_layout_test() ->
     {ok, Addr} = i2p_router_info:parse_address(Bin).
 
 %% The NTCP2 options are host, i (16-byte IV, I2P Base64), port, s (32-byte
-%% static key, I2P Base64), v=2 and caps (4 for IPv4) — matching i2pd's
-%% WriteToStream.
+%% static key, I2P Base64) and v=2, matching i2pd's WriteToStream. A published
+%% NTCP2 address carries no `caps`: i2pd writes that option only for the
+%% non-published form, the family being implied by `host`.
 ntcp2_address_options_test() ->
     Addr = i2p_router_info:ntcp2_address(<<"192.0.2.10">>, 4668, static_key(), iv()),
     #{options := Options} = Addr,
     ?assertEqual(<<"192.0.2.10">>, maps:get(<<"host">>, Options)),
     ?assertEqual(<<"4668">>, maps:get(<<"port">>, Options)),
     ?assertEqual(<<"2">>, maps:get(<<"v">>, Options)),
-    ?assertEqual(<<"4">>, maps:get(<<"caps">>, Options)),
+    ?assertEqual(false, maps:is_key(<<"caps">>, Options)),
     IV = i2p_keys:decode_b64(maps:get(<<"i">>, Options)),
     Static = i2p_keys:decode_b64(maps:get(<<"s">>, Options)),
     ?assertEqual(iv(), IV),
@@ -102,11 +103,11 @@ ntcp2_address_options_test() ->
     ?assertEqual(24, byte_size(maps:get(<<"i">>, Options))),
     ?assertEqual(44, byte_size(maps:get(<<"s">>, Options))).
 
-%% An IPv6 host derives the `caps` flag 6.
-ntcp2_address_ipv6_caps_test() ->
+%% The same holds for an IPv6 host: family comes from `host`, not `caps`.
+ntcp2_address_ipv6_has_no_caps_test() ->
     Addr = i2p_router_info:ntcp2_address(<<"2001:db8::1">>, 4668, static_key(), iv()),
     #{options := Options} = Addr,
-    ?assertEqual(<<"6">>, maps:get(<<"caps">>, Options)).
+    ?assertEqual(false, maps:is_key(<<"caps">>, Options)).
 
 ntcp2_nonpublished_address_roundtrip_test() ->
     {Identity, Seed} = test_identity(),
@@ -121,17 +122,19 @@ ntcp2_nonpublished_address_roundtrip_test() ->
     ?assertEqual([Addr], i2p_router_info:addresses(Parsed)),
     ?assertEqual({error, no_reachable_ntcp2}, i2p_router_info:ntcp2_connector(Parsed)).
 
-%% The SSU2 `caps` option advertises the family letter plus the `B`
-%% peer-test capability for both host families.
+%% A published SSU2 address carries the i2pd capability letters: `B`
+%% (peer-test participant) and `C` (introducer). Cost is i2pd's
+%% COST_SSU2_DIRECT = 8. The host family is not repeated in `caps`.
 ssu2_address_caps_test() ->
     Addr = i2p_router_info:ssu2_address(<<"192.0.2.10">>, 4668, static_key(), intro_key()),
-    #{options := Options} = Addr,
-    ?assertEqual(<<"4B">>, maps:get(<<"caps">>, Options)).
+    #{options := Options, cost := Cost} = Addr,
+    ?assertEqual(8, Cost),
+    ?assertEqual(<<"BC">>, maps:get(<<"caps">>, Options)).
 
 ssu2_address_ipv6_caps_test() ->
     Addr = i2p_router_info:ssu2_address(<<"2001:db8::1">>, 4668, static_key(), intro_key()),
     #{options := Options} = Addr,
-    ?assertEqual(<<"6B">>, maps:get(<<"caps">>, Options)).
+    ?assertEqual(<<"BC">>, maps:get(<<"caps">>, Options)).
 
 %% A published SSU2 address round-trips through parse, and `B` in `caps`
 %% surfaces as the `peer_test` capability for Bob's Charlie selection.
@@ -145,6 +148,31 @@ ssu2_address_options_reports_peer_test_test() ->
     ?assertEqual(<<"192.0.2.10">>, maps:get(host, Opts)),
     ?assertEqual(4668, maps:get(port, Opts)),
     ?assertEqual(static_key(), maps:get(static_key, Opts)).
+
+%% `pq` is kept verbatim, not interpreted: a peer's post-quantum capability
+%% is a handshake variant this router does not implement, and the raw value
+%% is what a SessionCreated decode failure has to name (#VG3CAM1). i2pd
+%% writes one digit; the live peer that could not complete a handshake wrote
+%% a comma-separated list, so parsing here would lose the evidence.
+ssu2_address_options_reports_pq_verbatim_test() ->
+    {Identity, Seed} = test_identity(),
+    Addr = #{
+        transport => <<"SSU2">>,
+        cost => 5,
+        expiration => 0,
+        options => #{
+            <<"host">> => <<"192.0.2.10">>,
+            <<"port">> => <<"4668">>,
+            <<"s">> => i2p_keys:encode_b64(static_key()),
+            <<"i">> => i2p_keys:encode_b64(intro_key()),
+            <<"v">> => <<"2">>,
+            <<"pq">> => <<"4,3">>
+        }
+    },
+    RI = build(Identity, Seed, [Addr, ntcp2_addr()]),
+    {ok, RI} = i2p_router_info:parse(i2p_router_info:to_binary(RI)),
+    {ok, Opts} = i2p_router_info:ssu2_address_options(RI),
+    ?assertEqual(<<"4,3">>, maps:get(pq, Opts)).
 
 %% An address without a `caps` option is still usable, but not a
 %% peer-test participant.
@@ -167,8 +195,9 @@ ssu2_address_options_peer_test_absent_test() ->
     {ok, Opts} = i2p_router_info:ssu2_address_options(RI),
     ?assertEqual(false, maps:get(peer_test, Opts)).
 
-%% A published SSU2 address parses as published with no introducers and
-%% no `C` capability.
+%% A published SSU2 address parses as published with no introducers, and
+%% advertises both the peer-test (`B`) and introducer (`C`) capabilities,
+%% exactly as i2pd's published form does.
 ssu2_address_options_published_defaults_test() ->
     {Identity, Seed} = test_identity(),
     Addr = i2p_router_info:ssu2_address(<<"192.0.2.10">>, 4668, static_key(), intro_key()),
@@ -179,7 +208,8 @@ ssu2_address_options_published_defaults_test() ->
     ?assertEqual(<<"192.0.2.10">>, maps:get(host, Opts)),
     ?assertEqual(4668, maps:get(port, Opts)),
     ?assertEqual([], maps:get(introducers, Opts)),
-    ?assertEqual(false, maps:get(introducer, Opts)).
+    ?assertEqual(true, maps:get(peer_test, Opts)),
+    ?assertEqual(true, maps:get(introducer, Opts)).
 
 %% The `C` caps letter (SSU2 introducer capability) surfaces separately
 %% from the `B` peer-test letter.
@@ -213,7 +243,7 @@ ssu2_introducer_address_roundtrip_test() ->
     Addr = i2p_router_info:ssu2_introducer_address(
         <<"192.0.2.55">>, static_key(), intro_key(), [Intro1, Intro2, Intro3]
     ),
-    #{transport := <<"SSU2">>, cost := 14, options := Options} = Addr,
+    #{transport := <<"SSU2">>, cost := 15, options := Options} = Addr,
     ?assertEqual(<<"4">>, maps:get(<<"caps">>, Options)),
     ?assertEqual(false, maps:is_key(<<"host">>, Options)),
     RI = build(Identity, Seed, [Addr, ntcp2_addr()]),
@@ -237,7 +267,7 @@ ssu2_introducer_address_exact_options_test() ->
     Addr = i2p_router_info:ssu2_introducer_address(
         <<"192.0.2.55">>, static_key(), intro_key(), Intros
     ),
-    #{cost := 14, options := Options} = Addr,
+    #{cost := 15, options := Options} = Addr,
     ?assertEqual(<<"4">>, maps:get(<<"caps">>, Options)),
     ?assertEqual(i2p_keys:encode_b64(Hash), maps:get(<<"ih0">>, Options)),
     ?assertEqual(<<"7">>, maps:get(<<"itag0">>, Options)),
@@ -280,17 +310,11 @@ ssu2_introducer_address_needs_introducers_test() ->
     {ok, RI} = i2p_router_info:parse(i2p_router_info:to_binary(RI)),
     ?assertEqual(error, i2p_router_info:ssu2_address_options(RI)).
 
-%% Options keys are serialized in sorted order (caps, host, i, port, s, v).
+%% Options keys are serialized in sorted order (host, i, port, s, v).
 ntcp2_address_sorted_options_test() ->
     Addr = i2p_router_info:ntcp2_address(<<"192.0.2.10">>, 4668, static_key(), iv()),
     #{options := Options} = Addr,
     Pairs = <<
-        4:8,
-        <<"caps">>/binary,
-        $=,
-        1:8,
-        <<"4">>/binary,
-        $;,
         4:8,
         <<"host">>/binary,
         $=,
@@ -477,11 +501,11 @@ connector_no_ntcp2_test() ->
 %%% --------------------------------------------------------------------------
 
 caps_string_composes_valid_forms_test() ->
-    ?assertEqual(<<"RL">>, i2p_router_info:caps_string($L, true, false)),
-    ?assertEqual(<<"UL">>, i2p_router_info:caps_string($L, false, false)),
-    ?assertEqual(<<"RLf">>, i2p_router_info:caps_string($L, true, true)),
-    ?assertEqual(<<"UMf">>, i2p_router_info:caps_string($M, false, true)),
-    ?assertEqual(<<"RX">>, i2p_router_info:caps_string($X, true, false)).
+    ?assertEqual(<<"LR">>, i2p_router_info:caps_string($L, true, false)),
+    ?assertEqual(<<"LU">>, i2p_router_info:caps_string($L, false, false)),
+    ?assertEqual(<<"LfR">>, i2p_router_info:caps_string($L, true, true)),
+    ?assertEqual(<<"MfU">>, i2p_router_info:caps_string($M, false, true)),
+    ?assertEqual(<<"XR">>, i2p_router_info:caps_string($X, true, false)).
 
 caps_string_rejects_bad_bandwidth_test() ->
     ?assertError({bad_caps_bandwidth, $_}, i2p_router_info:caps_string($_, true, false)),

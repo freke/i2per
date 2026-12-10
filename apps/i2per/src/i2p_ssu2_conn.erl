@@ -283,14 +283,20 @@ Dial-out address options for a remote SSU2 router, as produced by
 `f:i2p_router_info:ssu2_address_options/1` plus a `peer_test` flag. The
 `peer_test` key is carried through the session but not consumed by the
 Alice-side handshake; it is a hint that the remote advertises the `B`
-(peer-test capable) capability.
+(peer-test capable) capability. `pq` is the remote's raw post-quantum
+capability, also carried rather than consumed: this handshake implements no
+PQ variant, and the value is what a decode failure has to name.
 """.
 -type remote_opts() :: #{
     host := binary(),
     port := 1..65535,
     static_key := binary(),
     intro_key := binary(),
-    peer_test := boolean()
+    peer_test := boolean(),
+    %% The peer's raw SSU2 post-quantum capability, when it publishes one.
+    %% Not consumed by this handshake (there is no PQ variant here), but
+    %% carried so a decode failure can name it (#VG3CAM1).
+    pq => undefined | binary()
 }.
 
 -doc """
@@ -889,8 +895,10 @@ on_packet(Packet, State = #{phase := session_request}) ->
             {State1, SRPacket} = new_session_request(State, Token),
             resend_now(State1#{sr_packet => SRPacket}),
             State1#{timer_ref => arm_timer()};
+        {ok, #{token := 0} = Retry} ->
+            retry_rejected(Retry, State);
         _Other ->
-            %% Retry rejected (token 0) or not a Retry: keep waiting.
+            %% Not a Retry: keep waiting for the SessionCreated.
             maybe_created(Packet, State)
     end;
 on_packet(Packet, State = #{phase := session_created_wait}) ->
@@ -945,6 +953,26 @@ on_packet(Packet, State = #{phase := established}) ->
                     data_packet(Packet, State1)
             end
     end.
+
+%% A Retry granting no token is a refusal: the responder will never create the
+%% session, and its Termination block names why (19 is "connection limits
+%% reached"). This used to fall through to `maybe_created/2`, whose
+%% SessionCreated decoder opened the Retry under the wrong keys and exited
+%% `{protocol_error, created_decode}` - a routine refusal reported as a
+%% protocol violation, with the responder's reason discarded. `shutdown` so
+%% the temporary child leaves no crash report; `m:i2p_peer` unwraps the reason
+%% into its `ssu2_dial_parked` event.
+retry_rejected(Retry, State) ->
+    Reason =
+        case lists:keyfind(termination, 1, maps:get(blocks, Retry, [])) of
+            {termination, _Valid, TerminationReason, _Addl} -> TerminationReason;
+            false -> undefined
+        end,
+    i2p_log:debug(
+        {ssu2, retry_rejected, Reason},
+        #{endpoint => maps:get(endpoint, State, undefined)}
+    ),
+    exit({shutdown, {retry_rejected, Reason}}).
 
 %% Peek whether an inbound datagram to an established session is an
 %% out-of-session PeerTest (long header, type 7) rather than a Data packet.
@@ -1086,9 +1114,33 @@ maybe_created(Packet, State) ->
                 resends => 0,
                 timer_ref => arm_timer()
             });
-        error ->
+        {error, Stage} ->
+            log_created_decode(Stage, Packet, State),
             exit({protocol_error, created_decode})
     end.
+
+%% A SessionCreated that will not decode exits the session with one generic
+%% reason, and without a capture that is indistinguishable from a malformed
+%% datagram, a peer mid-upgrade, or a key-derivation mismatch. The stage names
+%% which step disagreed and the packet is the capture that makes it
+%% reproducible offline. Debug like every wire frame: one line per failed
+%% handshake, off at the shipped level.
+log_created_decode(Stage, Packet, State) ->
+    i2p_log:debug(
+        {ssu2, created_decode, stage_name(Stage)},
+        fun() ->
+            Remote = maps:get(remote, maps:get(config, State), #{}),
+            #{
+                stage => Stage,
+                remote => Remote,
+                packet => base64:encode(Packet)
+            }
+        end
+    ).
+
+%% The header detail is a binary, which a label may be but should not be.
+stage_name({header, _Header}) -> header;
+stage_name(Stage) -> Stage.
 
 %% Bob: full SessionConfirmed assembled; verify RI against Alice's key.
 establish(HS1, Info, State) ->

@@ -164,6 +164,7 @@ stb_transit_accept_and_forward(_Config) ->
         AllRouters
     ),
     ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    register_mock_peer(self()),
     {Pid, _Local} = start_tunnel_srv(OurRouter),
     try
         CreatorHash = crypto:strong_rand_bytes(32),
@@ -195,7 +196,20 @@ stb_transit_accept_and_forward(_Config) ->
             i2p_ecies:encrypt_build_records(HopDescs, Plaintexts, ObepPos),
         Stb = i2p_i2np:short_tunnel_build(EncRecords),
         MsgID = crypto:strong_rand_bytes(4),
-        i2p_tunnel_srv ! {i2np, self(), CreatorHash, Stb#{msg_id := MsgID}},
+        %% Delivered as a LOCAL garlic clove, the production shape: the clove
+        %% dispatcher rebuilds the STB as #{type, body, msg_id} and drops the
+        %% expiration, which is exactly the map forward_stb must repair before
+        %% `i2p_i2np:encode/1` sees it (MAADPQF). A direct {i2np, ...}
+        %% injection cannot regress here because the builder sets expiration.
+        Clove = #{
+            delivery => local,
+            type => 25,
+            msg_id => MsgID,
+            expiration => erlang:system_time(second) + 60,
+            data => maps:get(body, Stb)
+        },
+        GarlicMsg = i2p_garlic:wrap_router([Clove], maps:get(static_pub, OurRouter)),
+        i2p_tunnel_srv ! {i2np, self(), CreatorHash, GarlicMsg},
 
         ok = await_transit(300),
         [#{info := Info}] = maps:values(transit_status()),
@@ -204,8 +218,24 @@ stb_transit_accept_and_forward(_Config) ->
         ?assertEqual(301, maps:get(next_tunnel_id, Info)),
         ?assertEqual(hd(HopHashes), maps:get(next_hash, Info)),
         ?assertEqual(0, maps:get(layer_enc_type, Info)),
+
+        %% The forwarded STB must carry an expiration. The STB built here has
+        %% none (`pack_records/2` sets only type, msg_id and body), exactly
+        %% like a locally built one, and `i2p_i2np:encode/1` requires the
+        %% field -- the regression was a transit function_clause (MAADPQF).
+        {peer_sent, {send_when_ready, FwdHash, FwdMsg}} = await_forwarded_stb(),
+        ?assertEqual(hd(HopHashes), FwdHash),
+        %% The forward is resent under our own outbound message ID for that hop,
+        %% not the creator's, so it can be tracked as our send.
+        ?assertEqual(maps:get(send_msg_id, Info), maps:get(msg_id, FwdMsg)),
+        ?assertEqual(25, maps:get(type, FwdMsg)),
+        Exp = maps:get(expiration, FwdMsg),
+        ?assert(is_integer(Exp) andalso Exp > erlang:system_time(second)),
+        %% And the forward is actually encodable, which is what crashed.
+        ?assertMatch(<<25:8, _/binary>>, i2p_i2np:encode(FwdMsg)),
         ?assert(is_process_alive(whereis(i2p_tunnel_srv)))
     after
+        unregister_peer(),
         stop_tunnel_srv(Pid)
     end.
 
@@ -899,6 +929,20 @@ receive_frames(N, Acc) ->
             5000
         ),
     receive_frames(N, [Body | Acc]).
+
+%% The STB forward captured by the mock peer. `send_when_ready/2` is a cast,
+%% so the mock relays it as `{peer_sent, Cast}`; unrelated mailbox messages are
+%% drained until the forward arrives or the deadline passes.
+await_forwarded_stb() ->
+    i2p_ct_helpers:wait_msg(
+        fun(Msg) ->
+            case Msg of
+                {peer_sent, {send_when_ready, _, #{type := 25}}} -> {true, Msg};
+                _ -> false
+            end
+        end,
+        5000
+    ).
 
 %% assert_quiet/1 — assert that no frame wire arrives within Window ms. Uses a
 %% deadline (not a fixed sleep): any `{peer_sent, ...}` before the deadline

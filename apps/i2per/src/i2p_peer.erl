@@ -1730,7 +1730,7 @@ handle_dial_down(PeerHash, PeerState, Reason, State) ->
         true ->
             ok = i2p_counters:add(dials_escaped, 1),
             handle_connect_failed(
-                PeerHash, {dial_died, unwrap_ssu2_handshake_timeout(Reason)}, State1
+                PeerHash, {dial_died, unwrap_ssu2_exit(Reason)}, State1
             );
         false ->
             State1
@@ -1824,7 +1824,7 @@ init_connect(PeerHash, #{ri := RemoteRI}, Local) ->
 park_reported(_PeerHash, not_attempted) ->
     ok;
 park_reported(PeerHash, Reason) ->
-    NormalReason = unwrap_ssu2_handshake_timeout(Reason),
+    NormalReason = unwrap_ssu2_exit(Reason),
     ok = i2p_counters:add(ssu2_dials_parked, 1),
     ok = i2p_events:notify({ssu2_dial_parked, PeerHash, NormalReason}).
 
@@ -1833,10 +1833,16 @@ park_reported(PeerHash, Reason) ->
 %% child reports as a crash. It now stops with `{shutdown, {handshake_timeout,
 %% Phase}}` so no report is raised; unwrap that here so the peer-facing event
 %% and park reason keep their original shape (see #KA909BJ).
--spec unwrap_ssu2_handshake_timeout(term()) -> term().
-unwrap_ssu2_handshake_timeout({shutdown, {handshake_timeout, Phase}}) ->
+%%
+%% A Retry that grants no token is the same shape for the same reason: the
+%% responder refused the dial, the session leaves quietly, and the reason it
+%% carries (its Termination code) is what the park event has to name.
+-spec unwrap_ssu2_exit(term()) -> term().
+unwrap_ssu2_exit({shutdown, {handshake_timeout, Phase}}) ->
     {handshake_timeout, Phase};
-unwrap_ssu2_handshake_timeout(Reason) ->
+unwrap_ssu2_exit({shutdown, {retry_rejected, Reason}}) ->
+    {retry_rejected, Reason};
+unwrap_ssu2_exit(Reason) ->
     Reason.
 
 %% Tell the manager which transport this dial is about to attempt, before it
@@ -2016,7 +2022,7 @@ direct_ssu2_connect(PeerHash, RemoteOpts, Local) ->
 %% `undefined` for firewalled remotes and which carries `published` /
 %% `introducers` bookkeeping on top) down to the concrete dialable
 %% `remote_opts()` map the conn dial requires — host/port as concrete
-%% values and only the five keys its success typing accepts. Returns
+%% values and only the keys its success typing accepts. Returns
 %% `{ok, DialableOpts}` when the published SSU2 address is really a
 %% concrete host/port, `error` otherwise (firewalled remote).
 -spec dialable_remote_opts(map()) -> {ok, i2p_ssu2_conn:remote_opts()} | error.
@@ -2030,7 +2036,8 @@ dialable_remote_opts(RemoteOpts) ->
                 port => Port,
                 intro_key => maps:get(intro_key, RemoteOpts),
                 peer_test => maps:get(peer_test, RemoteOpts),
-                static_key => maps:get(static_key, RemoteOpts)
+                static_key => maps:get(static_key, RemoteOpts),
+                pq => maps:get(pq, RemoteOpts, undefined)
             }};
         false ->
             error
@@ -2268,6 +2275,10 @@ See #1Q4JREN.
     | {handshake_timeout, atom()}
     %% A datagram arrived and could not be used. Proof UDP works that way.
     | {protocol_error, atom()}
+    %% A datagram arrived and was a Retry granting no token: the responder
+    %% refused the dial. The number is its Termination reason (19 is
+    %% connection limits reached), `undefined` when it sent none.
+    | {retry_rejected, non_neg_integer() | undefined}
     %% The introducer leg: the introducer refused the relay, its response
     %% signature did not verify, or it refused to admit the session.
     | {relay_rejected, non_neg_integer()}

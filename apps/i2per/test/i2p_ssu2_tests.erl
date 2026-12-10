@@ -523,7 +523,102 @@ mirrored_conn_ids_enforced_via_real_handshake_test() ->
         Bik,
         KH2
     ),
-    ?assertEqual(error, i2p_ssu2:receive_session_created(SA1, Forged)).
+    ?assertMatch({error, {header, _}}, i2p_ssu2:receive_session_created(SA1, Forged)).
+
+%% A datagram too short to hold a SessionCreated is refused at the first
+%% step: the stage says so instead of the old undifferentiated `error`.
+created_decode_reports_open_ephemeral_stage_test() ->
+    {AlicePub, AlicePriv} = alice_keys(),
+    {Bpk, Bik, _BskPriv} = bob_full(),
+    SA0 = i2p_ssu2:alice_init(Bpk, Bik, AlicePriv, AlicePub),
+    {ok, _SR, SA1} =
+        i2p_ssu2:create_session_request(
+            SA0,
+            ephemeral(),
+            16#AAAA,
+            16#BBBB,
+            0,
+            1,
+            [{datetime, 1700000000}]
+        ),
+    TooShort = crypto:strong_rand_bytes(79),
+    ?assertEqual({error, open_ephemeral}, i2p_ssu2:receive_session_created(SA1, TooShort)).
+
+%% The header can open and mirror the request while the payload still fails
+%% its AEAD tag: the shape of a peer that derived a different key (a
+%% handshake variant we do not implement). It must report `decrypt`, which
+%% the old single `error` could not distinguish from a header mismatch.
+created_decode_reports_decrypt_stage_test() ->
+    {AlicePub, AlicePriv} = alice_keys(),
+    {Bpk, Bik, BskPriv} = bob_full(),
+    SA0 = i2p_ssu2:alice_init(Bpk, Bik, AlicePriv, AlicePub),
+    {ok, SR, SA1} =
+        i2p_ssu2:create_session_request(
+            SA0,
+            ephemeral(),
+            16#AAAA,
+            16#BBBB,
+            0,
+            1,
+            [{datetime, 1700000000}]
+        ),
+    SB0 = i2p_ssu2:bob_init(BskPriv, Bpk, Bik),
+    {ok, _Info, SB1} = i2p_ssu2:receive_session_request(SB0, SR),
+    {ok, SC, _SB2} =
+        i2p_ssu2:create_session_created(SB1, ephemeral(), 2, [{datetime, 1700000000}]),
+    {ok, Open} = open_created(SC, SB1),
+    Size = byte_size(Open) - 16,
+    <<Head:Size/binary, _Mac:16/binary>> = Open,
+    KH2 = maps:get(sess_create_header_key, SB1),
+    ?assertEqual(
+        {error, decrypt},
+        i2p_ssu2:receive_session_created(SA1, reseal_created(<<Head/binary, 0:128>>, Bik, KH2))
+    ).
+
+%% A payload that decrypts but is not a valid block sequence is the fourth
+%% distinct failure: the peer's crypto agreed and its encoding did not.
+created_decode_reports_blocks_stage_test() ->
+    {AlicePub, AlicePriv} = alice_keys(),
+    {Bpk, Bik, BskPriv} = bob_full(),
+    SA0 = i2p_ssu2:alice_init(Bpk, Bik, AlicePriv, AlicePub),
+    {ok, SR, SA1} =
+        i2p_ssu2:create_session_request(
+            SA0,
+            ephemeral(),
+            16#AAAA,
+            16#BBBB,
+            0,
+            1,
+            [{datetime, 1700000000}]
+        ),
+    SB0 = i2p_ssu2:bob_init(BskPriv, Bpk, Bik),
+    {ok, _Info, SB1} = i2p_ssu2:receive_session_request(SB0, SR),
+    BobEph = ephemeral(),
+    {ok, SC, _SB2} =
+        i2p_ssu2:create_session_created(SB1, BobEph, 2, [{datetime, 1700000000}]),
+    {ok, Open} = open_created(SC, SB1),
+    <<Header:32/binary, Y:32/binary, _/binary>> = Open,
+    H2 = i2p_crypto:mixhash(i2p_crypto:mixhash(maps:get(h, SB1), Header), Y),
+    {_Ck2, K} = i2p_crypto:mixkey(
+        maps:get(ck, SB1),
+        i2p_crypto:x25519_dh(BobEph, maps:get(peer_eph, SB1))
+    ),
+    %% A padding block, then a block that claims to start and stops: the
+    %% walk cannot complete the second TLV header.
+    BadPayload = <<254:8, 2:16, 0, 0, 1:8, 0:16, 5:8>>,
+    {CT, MAC} = i2p_crypto:chacha20_poly1305_encrypt(
+        K, i2p_crypto:zero_nonce(), BadPayload, H2
+    ),
+    KH2 = maps:get(sess_create_header_key, SB1),
+    ?assertEqual(
+        {error, blocks},
+        i2p_ssu2:receive_session_created(
+            SA1, reseal_created(<<Header/binary, Y/binary, CT/binary, MAC/binary>>, Bik, KH2)
+        )
+    ).
+
+reseal_created(Packet, Bik, KH2) ->
+    i2p_ssu2:seal_ephemeral(Packet, Bik, KH2).
 
 open_created(Packet, SB1) ->
     i2p_ssu2:open_ephemeral(

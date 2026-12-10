@@ -1274,9 +1274,30 @@ Alice receives SessionCreated.
 
 Input: state from `f:create_session_request/7` and the received datagram.
 Output: `{ok, Info, State'}` with `src_conn_id`, `dst_conn_id` and decoded
-payload `blocks`; `error` on any mismatch — including connection IDs that
-do not mirror the SessionRequest — or AEAD failure.
+payload `blocks`; `{error, Stage}` on any mismatch, where `Stage` names the
+first step that disagreed with the peer:
+
+* `open_ephemeral` - the datagram is shorter than the 80 bytes a
+  SessionCreated needs, so there is nothing to open. The header masking is
+  not authenticated, so a datagram sealed under the wrong key surfaces as
+  `header` or `decrypt` instead.
+* `frame` - the opened datagram is too short to hold a header, ephemeral key
+  and MAC.
+* `header` - the header opened but is not SessionCreated or does not mirror
+  the connection IDs of the SessionRequest. Carried as `{header, Header}`
+  with the opened 32-byte header, because the masking is not authenticated
+  and the fields are what say whether the peer answered a different request
+  or derived different keys.
+* `decrypt` - the header matched but the payload AEAD tag did not verify, so
+  the peer derived a different key.
+* `blocks` - the payload decrypted but is not a valid block sequence.
+
+The stage is part of the contract because all five used to collapse into one
+`error`, and a live failure was indistinguishable from a malformed packet
+without a packet capture.
 """.
+-type created_decode_stage() ::
+    open_ephemeral | frame | decrypt | blocks | {header, binary()}.
 -spec receive_session_created(state(), datagram()) ->
     {ok,
         #{
@@ -1285,7 +1306,7 @@ do not mirror the SessionRequest — or AEAD failure.
             blocks := [block()]
         },
         state()}
-    | error.
+    | {error, created_decode_stage()}.
 receive_session_created(State = #{bik := Bik}, Packet) ->
     KH2 = maps:get(sess_create_header_key, State),
     case open_ephemeral(Packet, Bik, KH2) of
@@ -1294,10 +1315,10 @@ receive_session_created(State = #{bik := Bik}, Packet) ->
                 {Header, Bepk, Ciphertext, MAC} ->
                     handle_session_created(State, Header, Bepk, Ciphertext, MAC);
                 error ->
-                    error
+                    {error, frame}
             end;
         error ->
-            error
+            {error, open_ephemeral}
     end.
 
 handle_session_created(State, Header, Bepk, Ciphertext, MAC) ->
@@ -1305,7 +1326,7 @@ handle_session_created(State, Header, Bepk, Ciphertext, MAC) ->
         #{src_conn_id := SrcConnId, dst_conn_id := DstConnId} ->
             proceed_session_created(State, SrcConnId, DstConnId, Header, Bepk, Ciphertext, MAC);
         error ->
-            error
+            {error, {header, Header}}
     end.
 
 proceed_session_created(State, SrcConnId, DstConnId, Header, Bepk, Ciphertext, MAC) ->
@@ -1322,7 +1343,7 @@ proceed_session_created(State, SrcConnId, DstConnId, Header, Bepk, Ciphertext, M
                 State, SrcConnId, DstConnId, Bepk, H2, Ciphertext, MAC, K, Ck2, Payload
             );
         error ->
-            error
+            {error, decrypt}
     end.
 
 finish_session_created(State, SrcConnId, DstConnId, Bepk, H2, Ciphertext, MAC, K, Ck2, Payload) ->
@@ -1343,7 +1364,7 @@ finish_session_created(State, SrcConnId, DstConnId, Bepk, H2, Ciphertext, MAC, K
                 },
                 State2};
         error ->
-            error
+            {error, blocks}
     end.
 
 -doc """

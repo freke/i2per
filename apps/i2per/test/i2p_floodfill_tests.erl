@@ -68,7 +68,7 @@ identity_includes_floodfill_caps_test() ->
     Local = i2p_identity:build_local(Id, <<"192.0.2.1">>, 4668, maps:get(sign_seed, Id)),
     RI = maps:get(ri, Local),
     Caps = maps:get(<<"caps">>, i2p_router_info:options(RI)),
-    ?assertEqual(<<"RLf">>, Caps),
+    ?assertEqual(<<"LfR">>, Caps),
     ?assert(i2p_router_info:validate_caps(Caps)),
     application:unset_env(i2per, floodfill).
 
