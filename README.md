@@ -535,8 +535,9 @@ more.
 
 ## Release limitations
 
-The 0.10.0 release does not implement NTCP1, SSU1, I2CP, or the legacy
-ElGamal/AES crypto formats. SSU2 path migration is outside this release.
+The 0.10.0 release does not implement NTCP1, SSU1, I2CP, the legacy
+ElGamal/AES crypto formats, or the post-quantum (ML-KEM) handshakes i2pd 2.59+
+offers in NTCP2 and SSU2. SSU2 path migration is outside this release.
 Floodfill and transit participation are available as bounded features, and
 transit gains an `auto` capacity mode plus expiry accounting; transit is off
 by default and enabled with a small bound in the shipped profile. Automatic NetDb-driven Charlie

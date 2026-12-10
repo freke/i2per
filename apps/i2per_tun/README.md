@@ -77,10 +77,13 @@ then, from another terminal on the same host:
 $ ping -c 2 10.113.0.2
 ```
 
-The ICMP echo requests are routed into the TUN device; the spike's drain
-loop logs one debug line per packet (`at => i2per_tun_dev, bytes => 84`,
-for a ping) and, for a TCP flow whose destination IP is in the static map,
-opens and holds a SAM STREAM session to that destination. IP packets are still
-not written back to the device — this proves fd ownership, the select loop and
-session spawning, not a full datapath.
+The ICMP echo requests are routed into the TUN device; the drain loop logs
+one debug line per packet (`at => i2per_tun_dev, bytes => 84`, for a ping)
+and, for a TCP flow whose destination IP is in the static map, opens and
+holds a SAM STREAM session to that destination. Bytes received on that
+stream are written back to the device (`i2per_tun_flow` sends
+`{tun_write, Bytes}`; `i2per_tun_dev` calls the device's `write/2`), so the
+relay is bidirectional. They are written as raw stream payload, though: there
+is no TCP termination or IP synthesis, so what the device receives is not a
+valid IP packet stream (see `T57SS4F`).
 ```

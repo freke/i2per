@@ -12,8 +12,9 @@ in the [I2P documentation](https://i2p.net/en/docs/).
 
 ## Release boundaries
 
-The 0.10.0 release does not implement NTCP1, SSU1, I2CP, or the legacy
-ElGamal/AES garlic formats. SSU2 path migration is also outside this release.
+The 0.10.0 release does not implement NTCP1, SSU1, I2CP, the legacy
+ElGamal/AES garlic formats, or the post-quantum (ML-KEM) handshakes i2pd 2.59+
+offers in NTCP2 and SSU2. SSU2 path migration is also outside this release.
 LeaseSet v1 (store type 1), EncryptedLeaseSet (store type 5) and
 MetaLeaseSet (store type 7) are implemented (#VANCF02, #3G0Z06C), and
 Datagram2 (Proposal 163) is implemented with replay protection (#NTWZWTC).
