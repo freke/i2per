@@ -3,8 +3,9 @@
 %% non-matching messages through `i2p_ct_helpers`.
 %%
 %% The suite covers session establishment, bidirectional I2NP delivery,
-%% keepalive and idle handling, fragmentation, and malformed-datagram
-%% tolerance. Deterministic handshake-recovery cases live in
+%% keepalive and idle handling, fragmentation, malformed-datagram tolerance,
+%% and the data-phase congestion control driven by real ACK/NACK exchanges.
+%% Deterministic handshake-recovery cases live in
 %% `i2p_ssu2_handshake_SUITE`; they inject delayed and lost SessionCreated
 %% replies and verify the public connection result without a test-level retry.
 
@@ -24,7 +25,9 @@
     large_fragmented_message_reassembled/1,
     garbage_datagram_survives/1,
     receive_window_does_not_grow_with_traffic/1,
-    established_session_retains_no_identity_material/1
+    established_session_retains_no_identity_material/1,
+    ack_drives_rtt_and_window/1,
+    nack_halves_window_and_retransmits/1
 ]).
 
 -define(APP, i2per).
@@ -63,7 +66,9 @@ all() ->
         large_fragmented_message_reassembled,
         garbage_datagram_survives,
         receive_window_does_not_grow_with_traffic,
-        established_session_retains_no_identity_material
+        established_session_retains_no_identity_material,
+        ack_drives_rtt_and_window,
+        nack_halves_window_and_retransmits
     ].
 
 %% ---------------------------------------------------------------------------
@@ -105,6 +110,10 @@ init_per_testcase(established_session_retains_no_identity_material, Config) ->
     %% nothing has to finish.
     start_app(Config, 30000);
 init_per_testcase(garbage_datagram_survives, Config) ->
+    start_app(Config, 30000);
+init_per_testcase(ack_drives_rtt_and_window, Config) ->
+    start_app(Config, 30000);
+init_per_testcase(nack_halves_window_and_retransmits, Config) ->
     start_app(Config, 30000);
 init_per_testcase(receive_window_does_not_grow_with_traffic, Config) ->
     %% No keepalive, no idle reap, and a long loss-recovery period: this case is
@@ -568,8 +577,134 @@ established_session_retains_no_identity_material(_Config) ->
     true = (maps:get(intro_key, BLocal) =:= maps:get(intro_key, BState)).
 
 %% ---------------------------------------------------------------------------
+%% Congestion control and RTT from a real ACK exchange (#JHAWFPA)
+%% ---------------------------------------------------------------------------
+%%
+%% `m:i2p_ssu2_cc_tests` proves the window arithmetic as pure functions, and
+%% `m:i2p_ssu2_cc_SUITE` proves the supervisor's aggregation. Neither can see
+%% the wiring in `f:i2p_ssu2_conn:process_ack/2`: that a real ACK from the peer
+%% actually reaches `update_rtt/3`, `apply_cc_ack/2` and `on_cc_loss/1`. These
+%% two cases drive that path over loopback with two live sessions.
+
+%% A genuine ACK from the peer seeds the RTT estimator and grows the window.
+%%
+%% The state read at establishment is asserted to have `rtt_initialized =>
+%% false`: establishment resets the estimator and the retransmission map, so
+%% any sample seen afterwards can only have come from data this case sent. The
+%% `ssthresh` equality is what attributes the growth to the ACK path rather
+%% than to loss recovery -- a NACK pairs the halving with `ssthresh` moving to
+%% the new window, and asserting only "the window changed" would pass on a
+%% build that treated every ACK as a loss.
+ack_drives_rtt_and_window(_Config) ->
+    {APid, BPid} = establish_pair(),
+    #{cwnd := Cwnd0, ssthresh := Ssthresh0, rtt_initialized := false} =
+        sys:get_state(APid),
+    Body = crypto:strong_rand_bytes(4000),
+    MsgId = 7001,
+    i2p_ssu2_conn:send_i2np(APid, 6, MsgId, Body),
+    ok = wait_i2np(BPid, MsgId, Body),
+    #{
+        cwnd := Cwnd1,
+        ssthresh := Ssthresh1,
+        rtt_initialized := true,
+        srtt_ms := Srtt,
+        rttvar_ms := Rttvar
+    } =
+        wait_session(
+            APid,
+            fun(S) ->
+                maps:get(rtt_initialized, S, false) andalso maps:get(cwnd, S, 0) > Cwnd0
+            end
+        ),
+    true = Cwnd1 > Cwnd0,
+    %% Slow start: the growth is acknowledgements, not a congestion response.
+    true = Ssthresh1 =:= Ssthresh0,
+    true = Srtt > 0,
+    true = Rttvar >= 1.
+
+%% A NACK halves the window, pins `ssthresh` to it, and retransmits the named
+%% packet under a fresh number -- all through the live session's inbound path.
+%%
+%% **Why the NACK is injected rather than waited for.** A NACK is produced by a
+%% gap in the peer's receive window, and a gap needs a datagram to be lost. A
+%% loopback UDP drop is not something a test can cause deterministically, so
+%% waiting for a real one would make this a flake or a hope. What is under test
+%% here is Alice's handling of the block (the `process_ack/2` wiring), not
+%% Bob's decision to send it -- that is `m:i2p_ssu2_recv`'s range walk, covered
+%% by `m:i2p_ssu2_recv_tests`. So the block is sealed and sent from Bob's own
+%% live state, and everything after it is the real path: the datagram crosses
+%% loopback, Alice decodes it, and `handle_ack/2` runs.
+%%
+%% **Bob is suspended** so he cannot acknowledge the data before the NACK
+%% names it; without that the target packet is gone from `out_pkts` by the time
+%% the NACK arrives and the loss branch never runs. The crafted packet reuses
+%% Bob's next packet number, which after resume is reused for his real ACK and
+%% discarded by Alice as a duplicate -- harmless, because his following ACK
+%% covers both numbers from the receive window.
+nack_halves_window_and_retransmits(_Config) ->
+    {APid, BPid} = establish_pair(),
+    B0 = sys:get_state(BPid),
+    ok = sys:suspend(BPid),
+    Body = <<"cc-nack">>,
+    MsgId = 7002,
+    try
+        i2p_ssu2_conn:send_i2np(APid, 6, MsgId, Body),
+        #{out_pkts := Out0, cwnd := Cwnd0} =
+            wait_session(APid, fun(S) -> map_size(maps:get(out_pkts, S, #{})) > 0 end),
+        [N] = maps:keys(Out0),
+        %% NACK N: AckThrough = N + 1 with no consecutive ACK below it, so the
+        %% first range is one NACK and nothing else.
+        Ack = {ack, N + 1, 0, [{1, 0}]},
+        %% The snapshot is Bob's established state, but the send runs in this
+        %% process: a live resend-timer ref would cancel Bob's own timer, and a
+        %% non-empty queue would drain into this mailbox. Bob cannot have
+        %% either here (ACK-only packets are not tracked), so both are
+        %% neutralised rather than trusted.
+        _ = i2p_ssu2_conn:send_packet(
+            [Ack],
+            B0#{data_resend_ref => undefined, send_queue => queue:new()},
+            false
+        ),
+        #{cwnd := Cwnd1, ssthresh := Ssthresh1, out_pkts := Out1} =
+            wait_session(APid, fun(S) -> maps:get(cwnd, S, 0) < Cwnd0 end),
+        Expected = max(i2p_ssu2_conn:mtu(), Cwnd0 div 2),
+        true = Cwnd1 =:= Expected,
+        true = Ssthresh1 =:= Expected,
+        %% The NACKed entry left the map and its blocks went out again under a
+        %% new number, which is the retransmission half of the same branch.
+        false = maps:is_key(N, Out1),
+        true = map_size(Out1) >= 1
+    after
+        ok = sys:resume(BPid)
+    end,
+    ok = wait_i2np(BPid, MsgId, Body).
+
+%% ---------------------------------------------------------------------------
 %% Helpers
 %% ---------------------------------------------------------------------------
+
+%% Poll a live session's state until `Pred` holds, and return the state that
+%% satisfied it. `sys:get_state/1` is a synchronous call into the process, so
+%% each reading is a state the session has already reached; the sleep only
+%% paces the retries. A deadline rather than an unbounded loop, so a wiring
+%% regression fails as a timeout instead of a hang.
+wait_session(Pid, Pred) ->
+    wait_session(Pid, Pred, erlang:monotonic_time(millisecond) + ?DATA_WINDOW).
+
+wait_session(Pid, Pred, Deadline) ->
+    State = sys:get_state(Pid),
+    case Pred(State) of
+        true ->
+            State;
+        false ->
+            case erlang:monotonic_time(millisecond) >= Deadline of
+                true ->
+                    erlang:error({session_state_timeout, Pid});
+                false ->
+                    timer:sleep(10),
+                    wait_session(Pid, Pred, Deadline)
+            end
+    end.
 
 %% Stand up a pair, push `N` messages one way, and return the receiving
 %% session's live heap and window size once the whole run has been processed.
