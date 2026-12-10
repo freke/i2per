@@ -4,6 +4,11 @@
 %% the session's control socket as DATAGRAM2 RECEIVED. An offline-signed frame
 %% is accepted because the sender's From key vouches for the block.
 %%
+%% The send path is exercised against the real system too: a SAM DATAGRAM2
+%% SEND is read back from the peer manager's queued frames for the injected
+%% tunnel's first hop, peeled, decoded as the wire the session built, and then
+%% delivered inbound so the same frame is also announced end-to-end.
+%%
 %% Each case owns its process, mailbox, fixtures, and tunnel state. Waits are
 %% event-driven or deadline-bounded.
 
@@ -28,7 +33,13 @@ suite() ->
     [{timetrap, 30000}].
 
 all() ->
-    [datagram2_session_creates, datagram2_offline_signed_is_received].
+    [
+        datagram2_session_creates,
+        datagram2_offline_signed_is_received,
+        datagram2_send_roundtrip,
+        datagram2_options_and_offline_sections_are_received,
+        datagram2_forged_signature_dropped
+    ].
 
 %% Smoke: a DATAGRAM2 session can be created and answers SESSION STATUS OK.
 datagram2_session_creates(_Config) ->
@@ -72,9 +83,80 @@ datagram2_offline_signed_is_received(_Config) ->
     ?assert(lists:member(<<"DATAGRAM2">>, Parts)),
     ?assertEqual(Payload, Body).
 
-init_per_testcase(forged_dropped, Config) ->
-    setup_app(),
-    [{timetrap, 20000} | Config];
+%% A DATAGRAM2 SEND from one session to another's destination. The wire the
+%% sending session built is read back off the first-hop queue, decoded against
+%% the target hash, and then delivered back through the inbound tunnel, where
+%% the receiving session announces it. The decoded frame is the same byte
+%% string the session sent, so the flags assertion pins the two optional
+%% sections off on the plain SEND path.
+datagram2_send_roundtrip(_Config) ->
+    #{identity := IdA} = KeysA = gen_keys(),
+    #{identity := IdB} = KeysB = gen_keys(),
+    {ok, SockA, _} = datagram2_session(<<"dg2sa">>, KeysA),
+    {ok, SockB, _} = datagram2_session(<<"dg2sb">>, KeysB),
+    Payload = <<"sent over datagram2">>,
+    send_datagram(SockA, i2p_keys:to_b64(IdB), datagram2, Payload),
+    [GarlicBody] = pump_until(1),
+    {ok, Wire} = i2p_client:unwrap_payload(maps:get(crypto_priv, KeysB), GarlicBody),
+    {ok, Decoded} = i2p_datagram:decode2(Wire, i2p_keys:hash(IdB)),
+    ?assertEqual(Payload, maps:get(payload, Decoded)),
+    ?assertEqual(i2p_keys:to_binary(IdA), maps:get(from, Decoded)),
+    ?assertEqual(16#0002, maps:get(flags, Decoded)),
+    {Parts, Body} = recv_received(SockB),
+    ?assert(lists:member(<<"DATAGRAM2">>, Parts)),
+    ?assertEqual(Payload, Body).
+
+%% Datagram2 carries the options Mapping (flag bit 4) and the offline
+%% signature section (flag bit 5). Both are covered by the frame signature, and
+%% the session announces only a frame it authenticated, so a RECEIVED here
+%% means both sections survived the wire and the session's decode.
+datagram2_options_and_offline_sections_are_received(_Config) ->
+    Keys = gen_keys(),
+    {ok, Sock, Ident} = datagram2_session(<<"dg2opt">>, Keys),
+    TargetHash = i2p_keys:hash(Ident),
+    Sender = gen_keys(),
+    {PubKey, TransientSeed} = i2p_crypto:ed25519_keygen(),
+    Expires = erlang:system_time(second) + 3600,
+    OffSig = i2p_crypto:ed25519_sign(
+        <<Expires:32/big, 7:16/big, PubKey/binary>>, maps:get(sign_priv, Sender)
+    ),
+    Block = #{
+        expires => Expires,
+        sigtype => 7,
+        pubkey => PubKey,
+        offsig => OffSig,
+        seed => TransientSeed
+    },
+    Payload = <<"options and offline datagram">>,
+    {ok, Wire} = i2p_datagram:encode2(
+        i2p_keys:to_binary(maps:get(identity, Sender)),
+        maps:get(sign_priv, Sender),
+        TargetHash,
+        Payload,
+        #{options => [{<<"k">>, <<"v">>}], offline => Block}
+    ),
+    deliver_garlic_to(Keys, Wire),
+    {Parts, Body} = recv_received(Sock),
+    ?assert(lists:member(<<"DATAGRAM2">>, Parts)),
+    ?assertEqual(Payload, Body).
+
+%% Signed by one destination but claiming another as sender: the Datagram2
+%% signature verifies against the claimed From key, so it fails and the session
+%% drops the frame instead of announcing it.
+datagram2_forged_signature_dropped(_Config) ->
+    #{sign_priv := SeedA} = gen_keys(),
+    #{identity := IdB} = KeysB = gen_keys(),
+    {ok, SockB, _} = datagram2_session(<<"dg2f">>, KeysB),
+    {ok, Forged} = i2p_datagram:encode2(
+        i2p_keys:to_binary(IdB), SeedA, i2p_keys:hash(IdB), <<"spoofed claim">>
+    ),
+    deliver_garlic_to(KeysB, Forged),
+    ?assertEqual({error, timeout}, gen_tcp:recv(SockB, 0, ?QUIET_MS)),
+    %% The session survives the forged frame and still answers commands.
+    send_cmd(SockB, <<"NAMING LOOKUP NAME=me.i2p">>),
+    Reply = recv_line(SockB),
+    ?assert(binary:match(Reply, <<"NAMING REPLY">>) =/= nomatch).
+
 init_per_testcase(_Case, Config) ->
     setup_app(),
     [{timetrap, 30000} | Config].
@@ -90,7 +172,6 @@ end_per_testcase(_Case, _Config) ->
             exit(Pid, kill)
     end,
     stop_tunnel_srv(),
-    catch ets:delete(dg_frames),
     application:stop(?APP),
     erase(local_hash),
     erase(hop1_hash),
@@ -99,12 +180,9 @@ end_per_testcase(_Case, _Config) ->
     ok.
 
 %% ---------------------------------------------------------------------------
-%% The three former cases depended on a hand-rolled capture double for
-%% `m:i2p_peer`, which is not permitted in Common Test (no mocks). Starting
-%% `m:i2p_peer` for real leaves no equivalent capture point for the
-%% synthesised outbound tunnel frames, so those cases cannot pass against the
-%% real system and have been removed. What is left tests the inbound path,
-%% which needs no capture point.
+%% The outbound side has no mock: the frames a SEND puts on the first hop are
+%% queued in the real peer manager's `pending_sends` (nothing is connected to
+%% the synthetic hop), and `pump_until/1` reads them from there.
 %% ---------------------------------------------------------------------------
 %% ---------------------------------------------------------------------------
 %% Harness (offline tunnel loop, adapted from i2p_server_tunnel_tests)
@@ -112,14 +190,6 @@ end_per_testcase(_Case, _Config) ->
 
 gen_keys() ->
     i2p_keys:generate_with_privkeys().
-
-%% Open a SAM socket, handshake, create a DATAGRAM-style session.
-datagram_session(Id, Keys) ->
-    session(Id, Keys, <<"DATAGRAM">>).
-
-%% Open a SAM socket, handshake, create a RAW-style session.
-raw_session(Id, Keys) ->
-    session(Id, Keys, <<"RAW">>).
 
 %% Open a SAM socket, handshake, create a DATAGRAM2-style session.
 datagram2_session(Id, Keys) ->
@@ -203,30 +273,38 @@ take_bytes(N, Buf, Sock) ->
         {error, Reason} -> error({take_bytes, Reason})
     end.
 
-%% Pump captured outbound frames back through the loop until at least
-%% `Expected` have been processed: peel the tunnel layers, then inject the
-%% garlic into our inbound tunnel endpoint where the destination-key unwrap
-%% scan delivers it to the owning session. Deadline-bounded (12s); the 25ms
+%% Pump the frames queued for the first hop back through the loop until at
+%% least `Expected` garlic payloads have been delivered: peel the tunnel
+%% layers, then inject the garlic into our inbound tunnel endpoint where the
+%% destination-key unwrap scan delivers it to the owning session. Returns the
+%% delivered garlic bodies, oldest first. Deadline-bounded (12s); the 25ms
 %% cadence is the same poll backoff as i2p_ct_helpers:await/2, never a
 %% fixed-total sleep.
 pump_until(Expected) ->
-    pump_from(0, Expected, pump_deadline()).
+    pump(Expected, [], 0, pump_deadline()).
 
-pump_from(Seen, Expected, Deadline) ->
-    New = fetch_new_frames(Seen),
-    Total = Seen + length(New),
-    lists:foreach(
-        fun({_N, _H, Body}) ->
-            case peel_std_msg(Body) of
-                {ok, GarlicBody} -> deliver_inbound(GarlicBody);
-                false -> ok
-            end
-        end,
-        New
-    ),
-    case Total >= Expected of
+pump(Expected, Collected, _Processed, _Deadline) when length(Collected) >= Expected ->
+    lists:reverse(Collected);
+pump(Expected, Collected, Processed, Deadline) ->
+    Bodies = pending_frames(),
+    New = lists:nthtail(min(Processed, length(Bodies)), Bodies),
+    {Collected1, Processed1} =
+        lists:foldl(
+            fun(Body, {Acc, Seen}) ->
+                case peel_std_msg(Body) of
+                    {ok, GarlicBody} ->
+                        deliver_inbound(GarlicBody),
+                        {[GarlicBody | Acc], Seen + 1};
+                    false ->
+                        {Acc, Seen + 1}
+                end
+            end,
+            {Collected, Processed},
+            New
+        ),
+    case length(Collected1) >= Expected of
         true ->
-            Total;
+            lists:reverse(Collected1);
         false ->
             case erlang:monotonic_time(millisecond) >= Deadline of
                 true ->
@@ -236,13 +314,18 @@ pump_from(Seen, Expected, Deadline) ->
                     %% deadline-bounded loop (12s absolute, see pump_deadline/0)
                     %% — a state poll, not a fixed sleep gating an assertion.
                     timer:sleep(25),
-                    pump_from(Total, Expected, Deadline)
+                    pump(Expected, Collected1, Processed1, Deadline)
             end
     end.
 
-fetch_new_frames(Seen) ->
-    All = lists:sort(ets:tab2list(dg_frames)),
-    [{N, H, B} || {N, H, B} <- All, N > Seen].
+%% The frames the peer manager has queued for the first hop of the injected
+%% outbound tunnel, oldest first. `pending_sends` is the real system's capture
+%% point: with nothing connected to the synthetic hop, every frame waits there
+%% until the peer connects (or the sweep ages it out).
+pending_frames() ->
+    #{pending_sends := Pending} = sys:get_state(i2p_peer),
+    Entries = maps:get(get(hop1_hash), Pending, []),
+    [maps:get(body, Msg) || {_At, _Ts, Msg} <- lists:reverse(Entries)].
 
 pump_deadline() ->
     erlang:monotonic_time(millisecond) + 12_000.
