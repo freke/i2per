@@ -37,7 +37,9 @@ to run with no UPnP traffic at all, and the switch is hot. Instrumentation
 lands with the behaviour: mapping discovered, renewed, lost, refused.
 
 Config: app env `i2per` -> `upnp` (boolean, default false), `upnp_name`
-(string, default "I2Pd").
+(string, default "I2Pd"). Tests point discovery at a local fake gateway with
+`upnp_ssdp_addr`, `upnp_ssdp_port` and `upnp_discover_timeout_ms`; the defaults
+are the IGD multicast address, port 1900, and a five-second window.
 """.
 
 -behaviour(gen_server).
@@ -247,10 +249,11 @@ configured_ports() ->
 discover(St) ->
     case gen_udp:open(0, [binary, {active, true}]) of
         {ok, Sock} ->
+            {Addr, Port} = ssdp_target(),
             %% Query several service types: many gateways answer only one of
             %% them, so a single M-SEARCH would miss them (C2XSEV1).
-            _ = [gen_udp:send(Sock, ?SSDP_ADDR, ?SSDP_PORT, Msg) || Msg <- ssdp_searches()],
-            erlang:send_after(?DISCOVER_TIMEOUT_MS, self(), discover_timeout),
+            _ = [gen_udp:send(Sock, Addr, Port, Msg) || Msg <- ssdp_searches()],
+            erlang:send_after(discover_timeout_ms(), self(), discover_timeout),
             St#state{socket = Sock, last_error = undefined};
         {error, Reason} ->
             catch i2p_counters:add(upnp_mapping_refused, 1),
@@ -258,6 +261,17 @@ discover(St) ->
             TRef = erlang:send_after(?RENEW_INTERVAL_MS, self(), renew),
             St#state{timer = TRef, last_error = {discover_socket, Reason}}
     end.
+
+%% The SSDP target and discovery window are app-env overridable so a test can
+%% drive the whole wire path against a fake responder on loopback. Defaults are
+%% the IGD multicast group, port 1900, and the five-second search window.
+ssdp_target() ->
+    Addr = application:get_env(i2per, upnp_ssdp_addr, ?SSDP_ADDR),
+    Port = application:get_env(i2per, upnp_ssdp_port, ?SSDP_PORT),
+    {Addr, Port}.
+
+discover_timeout_ms() ->
+    application:get_env(i2per, upnp_discover_timeout_ms, ?DISCOVER_TIMEOUT_MS).
 
 ssdp_service_types() ->
     [
@@ -351,8 +365,10 @@ parse_control_url(Base, Body) ->
     case
         re:run(Body, "<service>(.*?)</service>", [global, dotall, {capture, all_but_first, list}])
     of
+        %% One capture group per match, so each block arrives wrapped: unwrap
+        %% before handing a block to the service-type matcher.
         {match, Blocks} ->
-            pick_wan_service(Base, Blocks);
+            pick_wan_service(Base, [Block || [Block] <- Blocks]);
         nomatch ->
             {error, no_wan_service}
     end.
@@ -371,7 +387,7 @@ pick_wan_service(Base, [Block | Rest]) ->
             case
                 re:run(Block, "<controlURL>([^<]+)</controlURL>", [{capture, all_but_first, list}])
             of
-                {match, [[CU]]} ->
+                {match, [CU]} ->
                     {ok, resolve_url(Base, string:trim(CU)),
                         "urn:schemas-upnp-org:service:" ++ Svc ++ ":" ++ Ver};
                 nomatch ->
