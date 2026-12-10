@@ -693,12 +693,14 @@ deepest(Depths) ->
 %% manager. `protected` would push that write through an rpc to the owner -- the very
 %% dependency this arrangement exists to avoid.
 %%
-%% ## Why the owner is the manager
+%% ## Why the owner is the sampler
 %%
 %% **So the list cannot outlive the handlers it describes.** A restarted manager comes
 %% back with zero handlers, the silent detach #G61Y2QZ records, so a registry that
-%% survived it would list subscribers no longer receiving anything. Tying the table to
-%% the manager makes the two agree by construction, with no teardown code to get wrong.
+%% survived it would list subscribers no longer receiving anything. The sampler owns
+%% the table and monitors the manager, so it exits -- and takes the table with it --
+%% the moment the manager goes: the two agree by construction, with no teardown code
+%% to get wrong.
 
 %% The registry table. **Named rather than passed around**, because neither long-lived
 %% writer (`f:attach/1`, `f:detach/1`) is the process that may own it.
@@ -788,9 +790,26 @@ forget_all(Collectors) ->
 %% the registry table by name and two processes cannot own one named table. See
 %% *Why the sampler is a spawn and not a child spec* above for what happens if this
 %% is skipped.
+%%
+%% **The new one is registered here, before it is allowed to run, and that is the
+%% other half of the same handover (#4HF6V2Q).** `f:stop_sampler/0` can only find a
+%% sampler by its name, so one that was spawned but had not registered yet was
+%% invisible to the next stop while already able to create the registry table: the
+%% old sampler's `ets:new/2` and the new one's collide, the loser dies, and a bus
+%% that is otherwise running is left with no sampler and no registry. Registering
+%% from this process closes the window by construction -- the name exists before
+%% the sampler's first instruction, so a sampler that can touch ETS is always one
+%% a later stop can find. The `start` message is what releases it, so the ordering
+%% is a handshake rather than a hope about scheduling.
 start_sampler(Bus) ->
     ok = stop_sampler(),
-    _ = spawn(fun() -> sample_loop(Bus) end),
+    Pid = spawn(fun() ->
+        receive
+            start -> sample_loop(Bus)
+        end
+    end),
+    true = register(?SAMPLER, Pid),
+    Pid ! start,
     ok.
 
 %% Exit when the bus goes, and own the registry while it lives.
@@ -799,6 +818,9 @@ start_sampler(Bus) ->
 %% process is its owner, and the owner is what makes it die with the bus: a restarted
 %% manager comes back with zero handlers, and a registry that outlived it would list
 %% subscribers no longer receiving anything.
+%%
+%% **Registered by `f:start_sampler/1`, not here**, so that the name exists before
+%% this function's first instruction; see the note there (#4HF6V2Q).
 sample_loop(Bus) ->
     %% **`named_table` is required, and without it the table silently has no name.**
     %% Measured on OTP 28.5: `ets:new(Name, [set, public])` yields
@@ -809,7 +831,6 @@ sample_loop(Bus) ->
     %% the symptom was a registry that was always empty rather than an error.
     _ = ets:new(?SUBSCRIBERS, [set, public, named_table, {read_concurrency, true}]),
     _ = sample_backlog(),
-    true = register(?SAMPLER, self()),
     tick(Bus, erlang:monitor(process, Bus), #{}).
 
 %% The bus is monitored once, outside the loop, so that a subscriber's death cannot
