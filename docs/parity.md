@@ -40,7 +40,7 @@ Rows are one verdict, not prose: **done** (implemented and exercised),
 | Transit tunnel participation | partial | available, bounded; off by default (no config: transit_max_tunnels defaults to 0); shipped profile enables a small bound (transit_max_tunnels 10, transit_bandwidth_kbps 64); 0 disables; tests: `i2p_tunnel_srv_SUITE` |
 | Inbound gateway role | done | tests: `i2p_tunnel_srv_SUITE` |
 | Outbound gateway role | done | client send runs in caller process (ADR 0003) |
-| Streaming protocol | partial | fixed window of 8 unacknowledged packets, immediate ACKs, double-NACK fast retransmit and 1 s retransmission rounds; no RTT/window congestion control (i2pd has both; decision tracked in `4JD1RTV`); field accessors read through and written around (#C252TF7); tests: `i2p_streaming_tests`, `i2p_stream_tests`, `i2p_stream_conn_SUITE` |
+| Streaming protocol | partial | fixed window of 8 unacknowledged packets, immediate ACKs, double-NACK fast retransmit and 1 s retransmission rounds; no RTT/window congestion control (i2pd has both; kept partial by decision in `4JD1RTV`); field accessors read through and written around (#C252TF7); tests: `i2p_streaming_tests`, `i2p_stream_tests`, `i2p_stream_conn_SUITE` (`send_window_stays_fixed_after_ack` pins the fixed-window bound) |
 | NetDb (lookup / store) | done | RI and LeaseSet lookups; tests: `i2p_netdb_tests`, `i2p_lookup_srv_SUITE` |
 | Floodfill participation | partial | available, off by default (floodfill env: true/false/auto; auto uses capacity_ok gate: bandwidth class O+ and published NTCP2); tests: `i2p_floodfill_tests`, `i2p_floodfill_SUITE` |
 | LeaseSet v2 | done | tests: `i2p_leaset_tests` |

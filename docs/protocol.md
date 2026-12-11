@@ -1404,7 +1404,9 @@ value is used as supplied. Each side then sets its outbound payload chunk size
 to the smaller of its local value and the normalized peer offer. The negotiated value limits application payload
 chunks; the streaming header and options are added around each chunk. This
 release has no RTT-based or window-based congestion control in the streaming
-layer; SSU2 gained both in 0.5.0.
+layer; SSU2 gained both in 0.5.0. The streaming send window is therefore a
+fixed bound, pinned by
+`i2p_stream_conn_SUITE:send_window_stays_fixed_after_ack`.
 
 **SAM integration.** `STREAM CONNECT` arrives on the stream's own socket and
 first tries same-router listener pairing, which reports `RESULT=OK`

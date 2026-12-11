@@ -25,6 +25,7 @@
     low_syn_max_packet_size_is_clamped/1,
     zero_syn_max_packet_size_is_rejected/1,
     chunked_transfer_across_window/1,
+    send_window_stays_fixed_after_ack/1,
     out_of_order_reassembly/1,
     loss_fast_retransmit/1,
     duplicate_syn_gets_reanswered/1,
@@ -55,6 +56,7 @@ all() ->
         low_syn_max_packet_size_is_clamped,
         zero_syn_max_packet_size_is_rejected,
         chunked_transfer_across_window,
+        send_window_stays_fixed_after_ack,
         out_of_order_reassembly,
         loss_fast_retransmit,
         duplicate_syn_gets_reanswered,
@@ -448,6 +450,27 @@ chunked_transfer_across_window(_Config) ->
     %% Window holds only 4 chunks at first; acks flowing back refill it.
     pump(S, 7000),
     ?assertEqual(Payload, collect_data(ConnB)).
+
+%% The send window is a fixed bound, not a congestion window: an ACK frees
+%% exactly the packets it acknowledges and never widens the window. This pins
+%% the "partial" parity verdict (4JD1RTV) -- a slow-start or cwnd-growth
+%% implementation would release more than one chunk here.
+send_window_stays_fixed_after_ack(_Config) ->
+    S = pair(#{mtu => 64, window => 4}),
+    ConnA = maps:get(a, S),
+    ConnB = maps:get(b, S),
+    %% Three windows' worth of data, so growth would be visible.
+    i2p_stream_conn:send(ConnA, crypto:strong_rand_bytes(12 * 64)),
+    First = await_frames(maps:get(ta, S), 4),
+    ?assertEqual(4, length(First)),
+    %% Deliver one chunk; B acks it; the ack retires one in-flight packet.
+    deliver(ConnB, [hd(First)]),
+    [Ack] = await_frames(maps:get(tb, S), 1),
+    deliver(ConnA, [Ack]),
+    %% A fixed window refills by exactly one packet. A window that grew on
+    %% the ack would release two or more.
+    Refill = await_frames(maps:get(ta, S), 1),
+    ?assertEqual(1, length(Refill)).
 
 out_of_order_reassembly(_Config) ->
     Payload = crypto:strong_rand_bytes(180),
