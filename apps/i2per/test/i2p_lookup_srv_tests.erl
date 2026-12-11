@@ -626,3 +626,30 @@ ensure_netdb() ->
         _Pid ->
             existing
     end.
+
+%% A reply's fate is readable from three counters: received at all, arrived
+%% with nothing waiting for it, or arrived for a lookup whose store was
+%% refused. A lookup that times out with `received` still zero therefore means
+%% the reply never arrived - a different fix from a reply that was unusable.
+lookup_reply_counters_test() ->
+    Owner = ensure_netdb(),
+    try
+        with_fresh_stats(fun() ->
+            {ok, State0} = i2p_lookup_srv:init([?HASH]),
+            {noreply, _} =
+                i2p_lookup_srv:handle_info({db_stored, ?HASH, lease, stored}, State0),
+            ?assertEqual(1, counter(lookup_replies_received)),
+            ?assertEqual(1, counter(lookup_replies_no_pending)),
+            ?assertEqual(0, counter(lookup_replies_store_failed)),
+            Reason = {refused_with_reason, older},
+            resolve_stored_with(?HASH, lease, {not_stored, Reason}, caller()),
+            ?assertEqual(2, counter(lookup_replies_received)),
+            ?assertEqual(1, counter(lookup_replies_no_pending)),
+            ?assertEqual(1, counter(lookup_replies_store_failed))
+        end)
+    after
+        stop_netdb(Owner)
+    end.
+
+counter(Name) ->
+    maps:get(Name, i2p_counters:snapshot()).

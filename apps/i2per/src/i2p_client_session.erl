@@ -271,24 +271,38 @@ do_stream_connect(Target, Owner, State) ->
     end.
 
 resolve_target(Target) when is_binary(Target) ->
-    case i2p_keys:from_b64(Target) of
+    case i2p_keys:from_b64_destination(Target) of
         {ok, Identity} ->
             {ok, Target, i2p_keys:to_binary(Identity), i2p_keys:hash(Identity)};
         {error, _} ->
-            %% hostname / .b32: try address book, then naming
-            case i2p_addressbook:resolve(Target) of
-                {ok, DestB64} ->
-                    case i2p_keys:from_b64(DestB64) of
+            %% Not a base64 destination. A .b32.i2p name carries the hash, so
+            %% try the NetDb first; anything else goes through the address book.
+            case i2p_sam_parse:parse_b32_address(Target) of
+                {ok, DestHash} ->
+                    case i2p_client:find_lease_set_identity(DestHash) of
                         {ok, Id} ->
-                            {ok, DestB64, i2p_keys:to_binary(Id), i2p_keys:hash(Id)};
-                        {error, _} ->
-                            {error, bad_destination}
+                            {ok, i2p_keys:to_b64(Id), i2p_keys:to_binary(Id), DestHash};
+                        error ->
+                            resolve_book_target(Target)
                     end;
-                {error, _} ->
-                    {error, not_found}
+                error ->
+                    resolve_book_target(Target)
             end
     end;
 resolve_target(Target) when is_list(Target) ->
     resolve_target(list_to_binary(Target));
 resolve_target(Target) when is_map(Target) ->
     {error, bad_target}.
+
+resolve_book_target(Target) ->
+    case i2p_addressbook:resolve(Target) of
+        {ok, DestB64} ->
+            case i2p_keys:from_b64_destination(DestB64) of
+                {ok, Id} ->
+                    {ok, DestB64, i2p_keys:to_binary(Id), i2p_keys:hash(Id)};
+                {error, _} ->
+                    {error, bad_destination}
+            end;
+        {error, _} ->
+            {error, not_found}
+    end.

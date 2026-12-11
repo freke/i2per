@@ -1,7 +1,7 @@
 # i2per
 
 `i2per` is an Erlang/OTP implementation of an I2P router with a SAM v3 client
-bridge. This repository contains the 0.10.0 release. It implements the modern
+bridge. This repository contains the 0.0.10 development line. It implements the modern
 X25519 and Ed25519 protocol surface, including NTCP2, SSU2, ECIES tunnel
 creation, LeaseSet2, the I2P streaming protocol, and bounded tunnel relay
 participation.
@@ -9,19 +9,21 @@ participation.
 The project interoperates with I2P routers. It does not bundle code from
 `i2pd` or `i2p-java`; the repository's `NOTICE` file records the attribution.
 
-> **Status: 0.10.0 has been released.** The release page
+> **Status: 0.0.10 is the next release.** The release page
 > (<https://github.com/freke/i2per/releases>) will carry the relx tarball and its
 > provenance MANIFEST, built by CI from the tag rather than by a person
 > remembering to run `just release`. The documentation site is published from the
 > same tag at <https://freke.github.io/i2per/>. `CHANGELOG.md` records what
-> changed, including the known issues an operator should know about.
+> changed, including the known issues an operator should know about. See
+> [Release numbering](#release-numbering) for what `0.0.10`, `0.1.0` and `1.0.0`
+> mean.
 >
-> 0.10.0 is the hardening release. It carries the 0.9.0 parity-and-hardening
+> 0.0.10 is the hardening release. It carries the 0.9.0 parity-and-hardening
 > programme — every docs/parity.md verdict audited against the tree, the soak
 > and live smoke run against a real i2pd and the result recorded, transport
 > modularity as a behaviour + registry, the SAM TCP listener as a thin
 > translator onto i2p_sam_api, hermetic proxy/tun direct-call paths — and adds
-> the 0.10.0 fixes: transit participation is off by default and 0 disables it,
+> the 0.0.10 fixes: transit participation is off by default and 0 disables it,
 > the addressbook subscription fetcher ties inbound stream messages to the
 > connection it owns, the HTTP proxy forwards the client's headers and bounds
 > its response buffering, the SOCKS5 proxy accepts IPv6, and the tunnel,
@@ -97,7 +99,7 @@ Wait for `===> Booted i2per`, then run these checks at the Erlang prompt:
 application:ensure_all_started(i2per).
 true = is_pid(whereis(i2per_sup)).
 %% The version string moves with each release; it is the app's own {vsn, ...}.
-{ok, "0.10.0"} = application:get_key(i2per, vsn).
+{ok, "0.0.10"} = application:get_key(i2per, vsn).
 ```
 
 The successful results are `{ok,[i2per]}`, `true`, and `ok`. Leave the shell
@@ -347,7 +349,7 @@ application:set_env(i2per, addressbook, #{
 Values already present in `sys.config` or the application environment take
 precedence over values in `i2per.conf`. In particular, edit the release's
 `releases/<vsn>/sys.config` to change the shipped `./data` directory (the
-directory is named after the release, so it carries the version — `0.10.0` for
+directory is named after the release, so it carries the version — `0.0.10` for
 this release). A
 persistent boot requires `data_dir` and `seeds` in the application environment.
 The release profile sets `live_network = false` and `ntcp2_published = false`;
@@ -535,7 +537,7 @@ more.
 
 ## Release limitations
 
-The 0.10.0 release does not implement NTCP1, SSU1, I2CP, the legacy
+The 0.0.10 release does not implement NTCP1, SSU1, I2CP, the legacy
 ElGamal/AES crypto formats, or the post-quantum (ML-KEM) handshakes i2pd 2.59+
 offers in NTCP2 and SSU2. SSU2 path migration is outside this release.
 Floodfill and transit participation are available as bounded features, and
@@ -545,21 +547,34 @@ selection is implemented, and the tunnel build accepts up to 7 hops. LeaseSet
 v1, EncryptedLeaseSet and MetaLeaseSet are implemented, Datagram2 (Proposal
 163) is implemented with replay protection, and addressbook publication is
 implemented. The `i2per_tun` companion app ships (ADR 0001) but its packet data path is
-out of 1.0.0 scope (T57SS4F); the operator console ships as `i2per_proxy`
+out of 0.1.0 scope (T57SS4F); the operator console ships as `i2per_proxy`
 (ADR 0001); UPnP/NAT traversal ships as
 `i2p_upnp_srv`, off by default and hot-switchable, opening the pinhole only
 (it does not publish a reachable RouterAddress by itself). In-place relup upgrades
-are not supported; upgrading means installing a new tarball. 0.10.0 keeps the
+are not supported; upgrading means installing a new tarball. 0.0.10 keeps the
 0.8.0 wire format and adds the parity audit, transport modularity, SAM
-refactor, interop fixes and the 0.10.0 hardening; a `data_dir` written by
+refactor, interop fixes and the 0.0.10 hardening; a `data_dir` written by
 0.8.0 is read unchanged.
 
 `CHANGELOG.md` lists the known issues for this release: the event bus's far
 side is unbounded if a subscriber node stops draining (OTP 28 offers no cap
 from the router side).
 
-The 1.0.0 target is frozen in [`docs/parity.md`](docs/parity.md), which pins a
+The 0.1.0 target is frozen in [`docs/parity.md`](docs/parity.md), which pins a
 dated i2pd capability snapshot so "parity with i2pd" cannot drift as i2pd moves.
+
+## Release numbering
+
+| Range | Meaning |
+|---|---|
+| `0.0.x` | Pre-parity work. The next release is **0.0.10**. |
+| `0.1.0` | Functional parity with i2pd: the same things work the same way. |
+| `0.2.0`–`0.9.x` | The design phase, once its milestones are defined. |
+| `1.0.0` | The first release that is uniquely i2per rather than an i2pd equivalent. |
+
+Versions before `0.0.10` were released under the old scheme and keep the number
+they shipped with in `CHANGELOG.md`; their tags were removed when the schema
+changed.
 
 ## Documentation
 

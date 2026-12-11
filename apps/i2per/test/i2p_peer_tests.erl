@@ -674,3 +674,18 @@ mk_ecies_clove() ->
         expiration => 1800000000,
         data => mk_hash()
     }.
+
+connected_peers_reports_live_sessions_test() ->
+    Out = <<1:256>>,
+    Down = <<2:256>>,
+    In = <<3:256>>,
+    State = #{
+        peers => #{
+            Out => #{status => connected, attempts => 0, last_attempt => 0},
+            Down => #{status => backoff, attempts => 3, last_attempt => 0}
+        },
+        inbound => #{self() => {In, make_ref(), ntcp2}}
+    },
+    {reply, Hashes, _State} = i2p_peer:handle_call(connected_peers, {self(), make_ref()}, State),
+    %% Both directions count; a peer in backoff does not.
+    ?assertEqual([Out, In], Hashes).

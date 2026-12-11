@@ -17,7 +17,8 @@ key (`f:unwrap_payload/2`) and feeds the bytes to the owning session.
 {ok, {Gateway, TunnelID}} = i2p_client:pick_lease(LS),
 {ok, Body} = i2p_client:wrap_payload(DestPub, <<"hello">>),
 StdMsg = i2p_i2np:encode_std(#{type => 11, msg_id => ID,
-                               expiration_ms => 60000, body => Body}),
+                               expiration_ms => erlang:system_time(millisecond) + 60_000,
+                               body => Body}),
 %% The caller plays the outbound-gateway role itself, so the framing and the
 %% inverse-layer crypto cost the tunnel manager nothing.
 {ok, Injection} = i2p_tunnel_srv:outbound_injection(TunID),
@@ -32,6 +33,7 @@ ok = i2p_tunnel_srv:inject(Injection, {tunnel, Gateway, TunnelID}, StdMsg).
     wrap_payload/2,
     unwrap_payload/2,
     route_to_dest/1,
+    find_lease_set_identity/1,
     send_wire/2,
     send_datagram/5,
     send_raw/2,
@@ -49,7 +51,8 @@ remote destination's freshest lease and identity fields. Built by
     out_tid := 0..16#FFFFFFFF,
     gw := i2p_crypto:hash(),
     tid := 0..16#FFFFFFFF,
-    dest_pub := i2p_crypto:x25519_public_key(),
+    dest_pub := binary(),
+    dest_crypt => 0 | 4,
     dest_bin => binary(),
     dest_hash => i2p_crypto:hash()
 }.
@@ -60,8 +63,10 @@ ID to address the payload to.
 """.
 -type selected_lease() :: {i2p_crypto:hash(), 0..16#FFFFFFFF}.
 
-%% I2NP Data message type: the payload carrier inside the end-to-end clove.
--define(DATA_TYPE, 31).
+%% I2NP Data message type (i2pd's `eI2NPData`): the payload carrier inside the
+%% end-to-end clove. It is 20 on the I2NP wire, not the 7 some older
+%% documentation shows.
+-define(DATA_TYPE, 20).
 %% Clove lifetime in seconds from creation.
 -define(CLOVE_LIFETIME_S, 60).
 
@@ -156,11 +161,37 @@ wrap_payload(DestCryptoPub, Payload) ->
         delivery => local,
         type => ?DATA_TYPE,
         msg_id => crypto:strong_rand_bytes(4),
-        expiration => erlang:system_time(second) + ?CLOVE_LIFETIME_S,
+        %% The inner I2NP header's expiration is a 4-byte I2P Date:
+        %% milliseconds since the epoch, modulo 2^32.
+        expiration => (erlang:system_time(millisecond) + ?CLOVE_LIFETIME_S * 1000) band 16#FFFFFFFF,
         data => Payload
     },
     #{body := Body} = i2p_garlic:wrap_router([Clove], DestCryptoPub),
     {ok, Body}.
+
+-doc """
+Wrap raw stream payload for a classic Ed25519 + ElGamal destination.
+
+`f:wrap_payload/2` seals to an X25519 key with the ECIES ratchet, which a
+crypto type 0 destination cannot open. Here the payload travels as an I2NP
+Data message inside a classic garlic payload, sealed with the destination's
+2048-bit ElGamal key (`m:i2p_garlic:wrap_elgamal/3`).
+
+Input: `DestElgPub` - the 256-byte ElGamal key from the v1 LeaseSet;
+`DestHash` - the destination hash for the clove's delivery instructions;
+`Payload` - the raw stream bytes.
+Output: `{ok, GarlicBody}`.
+""".
+-spec wrap_elgamal(i2p_elgamal:public_key(), i2p_crypto:hash(), binary()) ->
+    {ok, <<_:8, _:_*8>>}.
+wrap_elgamal(DestElgPub, DestHash, Payload) ->
+    Msg = i2p_i2np:encode(#{
+        type => ?DATA_TYPE,
+        msg_id => crypto:strong_rand_bytes(4),
+        expiration => (erlang:system_time(millisecond) + ?CLOVE_LIFETIME_S * 1000) band 16#FFFFFFFF,
+        body => Payload
+    }),
+    {ok, i2p_garlic:wrap_elgamal(DestElgPub, DestHash, Msg)}.
 
 -doc """
 Open an end-to-end garlic payload with a destination's ECIES private key.
@@ -205,7 +236,7 @@ tunnel exists yet.
 """.
 -spec route_to_dest(binary()) -> {ok, route()} | error.
 route_to_dest(DestBin) ->
-    case i2p_keys:parse(DestBin) of
+    case i2p_keys:parse_destination(DestBin) of
         {ok, Identity} -> lease_route(Identity, DestBin);
         {error, _Reason} -> error
     end.
@@ -236,13 +267,19 @@ streaming packet.
 Output: `ok` or `{error, term()}`.
 """.
 -spec send_wire(route(), binary()) -> ok | {error, term()}.
-send_wire(#{out_tid := OutTid, gw := Gw, tid := Tid, dest_pub := DestPub}, Wire) ->
-    {ok, GarlicBody} = wrap_payload(DestPub, Wire),
+send_wire(#{out_tid := OutTid, gw := Gw, tid := Tid, dest_pub := DestPub} = Route, Wire) ->
+    {ok, GarlicBody} =
+        case maps:get(dest_crypt, Route, 4) of
+            0 ->
+                {ok, wrap_elgamal(DestPub, maps:get(dest_hash, Route), Wire)};
+            _ ->
+                wrap_payload(DestPub, Wire)
+        end,
     StdMsg =
         i2p_i2np:encode_std(#{
             type => 11,
             msg_id => crypto:strong_rand_bytes(4),
-            expiration_ms => 60000,
+            expiration_ms => erlang:system_time(millisecond) + 60000,
             body => GarlicBody
         }),
     case i2p_tunnel_srv:outbound_injection(OutTid) of
@@ -348,14 +385,27 @@ lease_route(Identity, DestBin) ->
         {ok, {v2, LeaseSet}} ->
             case pick_lease(LeaseSet) of
                 {ok, {Gw, Tid}} ->
-                    finish_lease_route(Gw, Tid, Identity, DestBin, DestHash);
+                    finish_lease_route(
+                        Gw,
+                        Tid,
+                        DestBin,
+                        DestHash,
+                        i2p_keys:public_key(Identity),
+                        i2p_keys:crypt_type(Identity)
+                    );
                 error ->
                     error
             end;
         {ok, {v1, LeaseSet}} ->
             case pick_lease_v1(LeaseSet) of
                 {ok, {Gw, Tid}} ->
-                    finish_lease_route(Gw, Tid, Identity, DestBin, DestHash);
+                    %% A v1 LeaseSet carries its own 256-byte ElGamal
+                    %% encryption key; it is the key the destination expects
+                    %% garlic encrypted to, whether or not the destination
+                    %% identity also has one.
+                    finish_lease_route(
+                        Gw, Tid, DestBin, DestHash, i2p_leaset_v1:encryption_key(LeaseSet), 0
+                    );
                 error ->
                     error
             end;
@@ -363,14 +413,15 @@ lease_route(Identity, DestBin) ->
             error
     end.
 
-finish_lease_route(Gw, Tid, Identity, DestBin, DestHash) ->
+finish_lease_route(Gw, Tid, DestBin, DestHash, DestPub, DestCrypt) ->
     case i2p_tunnel_srv:pick_outbound() of
         {ok, OutTid, _Entry} ->
             {ok, #{
                 out_tid => OutTid,
                 gw => Gw,
                 tid => Tid,
-                dest_pub => i2p_keys:public_key(Identity),
+                dest_pub => DestPub,
+                dest_crypt => DestCrypt,
                 dest_bin => DestBin,
                 dest_hash => DestHash
             }};
@@ -384,7 +435,7 @@ finish_lease_route(Gw, Tid, Identity, DestBin, DestHash) ->
 resolve_send_target(Target) when is_list(Target) ->
     resolve_send_target(list_to_binary(Target));
 resolve_send_target(Target) when is_binary(Target) ->
-    case i2p_keys:from_b64(Target) of
+    case i2p_keys:from_b64_destination(Target) of
         {ok, Identity} ->
             route_to_dest(i2p_keys:to_binary(Identity));
         {error, _} ->
@@ -399,7 +450,7 @@ resolve_send_target(Target) when is_binary(Target) ->
 resolve_named_target(Target) ->
     case i2p_sam_parse:parse_b32_address(Target) of
         {ok, DestHash} ->
-            case find_ls_by_hash(DestHash) of
+            case find_lease_set_identity(DestHash) of
                 {ok, Identity} ->
                     route_to_dest(i2p_keys:to_binary(Identity));
                 error ->
@@ -409,8 +460,18 @@ resolve_named_target(Target) ->
             resolve_book_target(Target)
     end.
 
--spec find_ls_by_hash(i2p_crypto:hash()) -> {ok, i2p_keys:identity()} | error.
-find_ls_by_hash(DestHash) ->
+-doc """
+Resolve a destination hash to its identity.
+
+Looks the LeaseSet up in the local NetDb first (v2 then v1), and falls back to
+the tunnel-based remote lookup (`m:i2p_lookup_srv`) for both versions.
+
+Input: `DestHash` - the 32-byte destination hash (the NetDb key, also the
+prefix of a `.b32.i2p` address).
+Output: `{ok, Identity}` from the LeaseSet's destination, or `error`.
+""".
+-spec find_lease_set_identity(i2p_crypto:hash()) -> {ok, i2p_keys:identity()} | error.
+find_lease_set_identity(DestHash) ->
     case i2p_netdb_srv:find_ls(DestHash) of
         {ok, Found} ->
             {ok, i2p_leaset:identity(Found)};
@@ -437,7 +498,7 @@ find_ls_by_hash(DestHash) ->
 resolve_book_target(Target) ->
     case i2p_addressbook:resolve(Target) of
         {ok, DestB64} ->
-            case i2p_keys:from_b64(DestB64) of
+            case i2p_keys:from_b64_destination(DestB64) of
                 {ok, Identity} -> route_to_dest(i2p_keys:to_binary(Identity));
                 {error, _} -> error
             end;

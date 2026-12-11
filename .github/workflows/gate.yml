@@ -270,7 +270,7 @@ jobs:
   # question it answers.
   #
   # Starts at one version, the same as devenv, because a matrix nobody has run
-  # is a matrix of guesses. Expansion is 1.0.0 material.
+  # is a matrix of guesses. Expansion is 0.1.0 material.
   #
   # **A pull request or `main`, by ref rather than by event.** Same rule and the
   # same reason as `full`: the question is about the code, and

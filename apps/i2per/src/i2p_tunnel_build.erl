@@ -79,7 +79,8 @@ existing callers are unaffected.
     note_timeout/3,
     clear_backoff/2,
     backoff_active/2,
-    tick_backoff/1
+    tick_backoff/1,
+    order_hops/2
 ]).
 
 -export_type([pool/0, build_backoff/0]).
@@ -164,7 +165,7 @@ do_build_outbound(#{local := Local, next_tunnel_id := Base} = State, Len, Pool) 
     OurHash = maps:get(hash, Local),
     %% Pick `Len` hops from the NetDb, excluding our own hash, skipping peers
     %% the reliability store calls out (when reliable alternatives exist).
-    HopHashes = select_hops(OurHash, Len),
+    HopHashes = select_hops(OurHash, Len, failed_hops(Pool, State)),
     case length(HopHashes) >= Len of
         false ->
             %% Not enough hops in NetDb yet; silently skip
@@ -227,7 +228,7 @@ do_build_inbound(
     #{local := Local, pending_in := PendingIn, next_tunnel_id := Base} = State, Len, Pool
 ) ->
     OurHash = maps:get(hash, Local),
-    HopHashes = select_hops(OurHash, Len),
+    HopHashes = select_hops(OurHash, Len, failed_hops(Pool, State)),
     case length(HopHashes) >= Len of
         false ->
             %% Not enough hops in NetDb yet; silently skip
@@ -411,6 +412,7 @@ note_timeout(Pool, FirstHop, State) ->
     Backoffs = maps:get(build_backoff, State, #{}),
     Previous = maps:get(Pool, Backoffs, #{failures => 0}),
     Failures = maps:get(failures, Previous) + 1,
+    ok = i2p_peer_rep:build_failed(FirstHop),
     PausedTicks =
         case Failures >= ?BACKOFF_AFTER of
             true -> min(?BACKOFF_MAX_PAUSED_TICKS, Failures - ?BACKOFF_AFTER + 1);
@@ -459,7 +461,7 @@ tick_backoff(State) ->
 
 %%%%%%% %%% Internal %%%%%%%
 
-%% select_hops/2 — distance-ordered hop candidates with unreliable peers
+%% select_hops/3 — distance-ordered hop candidates with unreliable peers
 %% skipped when reliable alternatives exist. Fetches a handful more than `Len`
 %% closest candidates so an avoided peer can be replaced by a slightly farther
 %% reliable one, then tops up from the avoided set when the NetDb cannot
@@ -468,13 +470,25 @@ tick_backoff(State) ->
 %% `false` for everyone and the first `Len` closest are returned, unchanged
 %% from distance-only selection.
 %%
+%% `Excluded` is the pool's most recent build-timeout first hop: it is skipped
+%% exactly like an avoided peer, so the retry after a timeout does not go back
+%% to the peer that just failed. It is a preference, not a hard filter, for the
+%% same reason as avoidance: a small NetDb must still be able to build.
+%%
 %% Candidates without a usable address (no published NTCP2 or SSU2 address, or
 %% carrying the unreachable/hidden caps `U`/`H`) are dropped before selection,
 %% matching i2pd, which never uses such routers as tunnel hops. When no usable
 %% router exists at all, selection falls back to the full candidate set so a
-%% build is never starved over address availability.
--spec select_hops(i2p_crypto:hash(), pos_integer()) -> [i2p_crypto:hash()].
-select_hops(OurHash, Len) ->
+%% build is never starved over address availability. Congestion caps do not
+%% disqualify a peer: `f:order_hops/2` ranks `D`/`E` behind clean peers and `G`
+%% last, the i2pd preference expressed as an ordering rather than a filter.
+%%
+%% The final order (see `f:order_hops/2`) puts connected peers first and keeps
+%% the hops of one path spread across IPv4 /16s - both are preferences, never
+%% hard filters, so a small NetDb still builds.
+-spec select_hops(i2p_crypto:hash(), pos_integer(), #{i2p_crypto:hash() => true}) ->
+    [i2p_crypto:hash()].
+select_hops(OurHash, Len, Excluded) ->
     Candidates = i2p_netdb_srv:closest(OurHash, Len + 1 + ?SELECT_MARGIN) -- [OurHash],
     Usable = [H || H <- Candidates, usable_hop(H)],
     Pool =
@@ -483,11 +497,134 @@ select_hops(OurHash, Len) ->
             _ -> Usable
         end,
     {Reliable, Avoided} = lists:partition(
-        fun(Hash) -> not i2p_peer_rep:avoided(Hash) end,
+        fun(Hash) -> not i2p_peer_rep:avoided(Hash) andalso not maps:is_key(Hash, Excluded) end,
         Pool
     ),
     TopUp = lists:sublist(Avoided, max(0, Len - length(Reliable))),
-    Reliable ++ TopUp.
+    Connected = maps:from_keys(connected_peers(), true),
+    order_hops(
+        [
+            {H, maps:is_key(H, Connected), subnet_of(H), congestion_rank(H)}
+         || H <- Reliable ++ TopUp
+        ],
+        Len
+    ).
+
+%% connected_peers/0 — peers with a live session, or none when the peer
+%% manager is not running or is too busy to answer.
+-spec connected_peers() -> [i2p_crypto:hash()].
+connected_peers() ->
+    try i2p_peer:connected_peers() of
+        Hashes -> Hashes
+    catch
+        exit:_ -> []
+    end.
+
+%% subnet_of/1 — the peer's IPv4 /16, when it publishes one.
+-spec subnet_of(i2p_crypto:hash()) -> {byte(), byte()} | undefined.
+subnet_of(Hash) ->
+    case i2p_netdb_srv:find(Hash) of
+        {ok, RI} -> host_subnet(i2p_router_info:addresses(RI));
+        not_found -> undefined
+    end.
+
+-spec host_subnet([map()]) -> {byte(), byte()} | undefined.
+host_subnet([]) ->
+    undefined;
+host_subnet([#{options := Options} | Rest]) ->
+    case maps:get(<<"host">>, Options, undefined) of
+        Host when is_binary(Host) ->
+            case inet:parse_ipv4strict_address(binary_to_list(Host)) of
+                {ok, {A, B, _C, _D}} -> {A, B};
+                {error, _} -> host_subnet(Rest)
+            end;
+        _ ->
+            host_subnet(Rest)
+    end;
+host_subnet([_ | Rest]) ->
+    host_subnet(Rest).
+
+%% congestion_rank/1 — the peer's advertised congestion: 0 none, 1 `D`
+%% (medium), 2 `E` (high), 3 `G` (reject all).
+-spec congestion_rank(i2p_crypto:hash()) -> 0..3.
+congestion_rank(Hash) ->
+    case i2p_netdb_srv:find(Hash) of
+        {ok, RI} -> caps_congestion(maps:get(<<"caps">>, i2p_router_info:options(RI), <<>>));
+        not_found -> 0
+    end.
+
+-spec caps_congestion(binary()) -> 0..3.
+caps_congestion(Caps) ->
+    lists:foldl(
+        fun({Letter, Rank}, Acc) ->
+            case binary:match(Caps, Letter) of
+                nomatch -> Acc;
+                _ -> max(Acc, Rank)
+            end
+        end,
+        0,
+        [{<<$D>>, 1}, {<<$E>>, 2}, {<<$G>>, 3}]
+    ).
+
+-doc """
+Order hop candidates for one tunnel path.
+
+Three preferences, applied in this order: advertised congestion (a peer
+carrying `G` - rejecting everything - sorts behind everyone; `E` and `D`
+behind clean peers), a connected peer as the first hop (the build message is
+handed to the first hop, so a live session avoids a cold dial and gives the
+reply a path back), and path diversity (a hop whose IPv4 /16 is already taken
+is skipped while alternatives remain, with skipped hops filling in only when
+the path would otherwise be short).
+
+Every rule is a preference, never a hard filter: a small NetDb still builds.
+
+Exported for tests: the rules are pure, and the NetDb and peer lookups that
+feed them stay in `f:select_hops/3`.
+""".
+-spec order_hops(
+    [{i2p_crypto:hash(), boolean(), {byte(), byte()} | undefined, 0..3}], pos_integer()
+) ->
+    [i2p_crypto:hash()].
+order_hops(Candidates, Len) ->
+    ByCongestion = lists:sort(
+        fun({_H1, _C1, _S1, R1}, {_H2, _C2, _S2, R2}) -> R1 =< R2 end, Candidates
+    ),
+    Ordered = connected_first(ByCongestion),
+    {Picked, Skipped} = take_diverse(Ordered, Len, [], []),
+    Remaining = max(0, Len - length(Picked)),
+    [H || {H, _} <- lists:reverse(Picked)] ++
+        lists:sublist([H || {H, _} <- lists:reverse(Skipped)], Remaining).
+
+%% connected_first/1 — hoist the first connected peer to the head, keeping
+%% every other candidate's order. Only the first hop's connectivity matters.
+connected_first(Hops) ->
+    case [C || C = {_H, true, _S, _R} <- Hops] of
+        [Best | _] -> [Best | [C || C <- Hops, C =/= Best]];
+        [] -> Hops
+    end.
+
+%% take_diverse/4 — walk the ordered hops, taking at most one per subnet.
+take_diverse(_Ordered, 0, Picked, Skipped) ->
+    {Picked, Skipped};
+take_diverse([], _Len, Picked, Skipped) ->
+    {Picked, Skipped};
+take_diverse([{H, _Connected, Subnet, _Rank} | Rest], Len, Picked, Skipped) ->
+    Used = [S || {_, S} <- Picked, S =/= undefined],
+    case Subnet =:= undefined orelse not lists:member(Subnet, Used) of
+        true -> take_diverse(Rest, Len - 1, [{H, Subnet} | Picked], Skipped);
+        false -> take_diverse(Rest, Len, Picked, [{H, Subnet} | Skipped])
+    end.
+
+%% failed_hops/2 — the first hop of the pool's most recent timed-out build.
+-spec failed_hops(pool(), i2p_tunnel_srv:tunnel_srv_state()) ->
+    #{i2p_crypto:hash() => true}.
+failed_hops(Pool, State) ->
+    Entry = maps:get(Pool, maps:get(build_backoff, State, #{}), #{}),
+    case maps:find(last_hop, Entry) of
+        {ok, Hop} -> #{Hop => true};
+        error -> #{}
+    end.
 
 %% usable_hop/1 — whether a router can actually be used as a tunnel hop: it
 %% must carry no unreachable/hidden caps and publish at least one NTCP2 or

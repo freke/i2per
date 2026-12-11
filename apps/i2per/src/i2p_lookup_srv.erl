@@ -267,7 +267,21 @@ handle_cast(_Msg, State) ->
 -spec handle_info(term(), state()) -> {noreply, state()}.
 handle_info({next_attempt, Composite}, State) ->
     {noreply, attempt(Composite, State)};
-handle_info({db_stored, Key, Kind, Outcome}, State) ->
+handle_info({db_stored, Key, Kind, Outcome}, State = #{pending := Pending}) ->
+    %% Three counters make a reply's fate readable: received at all, arrived
+    %% with nothing waiting for it, or arrived for a lookup whose store was
+    %% refused. A lookup that times out with `received` still zero died before
+    %% the reply, which is a different fix from one that saw a refusal.
+    ok = i2p_counters:add(lookup_replies_received, 1),
+    case maps:is_key({Kind, Key}, Pending) of
+        false ->
+            ok = i2p_counters:add(lookup_replies_no_pending, 1);
+        true ->
+            case Outcome of
+                {not_stored, _} -> ok = i2p_counters:add(lookup_replies_store_failed, 1);
+                stored -> ok
+            end
+    end,
     {noreply, resolve_stored(Key, Kind, Outcome, State)};
 handle_info({search_reply, Key, Peers}, State) ->
     {noreply, chase_all(Key, Peers, State)};
@@ -419,7 +433,7 @@ std_binary(#{type := Type, msg_id := MsgID, body := Body}) ->
     i2p_i2np:encode_std(#{
         type => Type,
         msg_id => MsgID,
-        expiration_ms => 60_000,
+        expiration_ms => erlang:system_time(millisecond) + 60_000,
         body => Body
     }).
 

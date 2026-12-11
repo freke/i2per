@@ -119,6 +119,7 @@ i2p_peer:stop().
     relay_introducers/0,
     send_when_ready/2,
     status/0,
+    connected_peers/0,
     dialed/0,
     router_hash/0,
     register_pending_reply/2,
@@ -420,6 +421,24 @@ status() ->
     gen_server:call(?MODULE, status).
 
 -doc """
+Return the hashes of peers with a live session.
+
+Both outbound sessions (`connected` peers) and inbound sessions count: either
+direction is a working two-way path, and hop selection wants the first hop on
+a path that already exists rather than one it has to dial cold. Answers `[]`
+when the peer manager is not running, so callers need no guard of their own.
+""".
+-spec connected_peers() -> [i2p_crypto:hash()].
+connected_peers() ->
+    case whereis(?MODULE) of
+        undefined -> [];
+        %% Short timeout: the tunnel manager calls this while building hops,
+        %% and this process may itself be waiting on the tunnel manager. The
+        %% preference is best-effort, so a timeout just answers [].
+        _ -> gen_server:call(?MODULE, connected_peers, 500)
+    end.
+
+-doc """
 Our own router identity hash.
 
 Output: the 32-byte SHA-256 hash of this router's RouterInfo identity — the
@@ -556,6 +575,13 @@ handle_call(status, _From, State) ->
     {reply, Summary, State};
 handle_call(dialed, _From, State) ->
     {reply, map_size(maps:get(inbound, State, #{})), State};
+handle_call(connected_peers, _From, State) ->
+    #{peers := Peers} = State,
+    Outbound = maps:keys(
+        maps:filter(fun(_Hash, #{status := Status}) -> Status =:= connected end, Peers)
+    ),
+    Inbound = [Hash || {_ConnPid, {Hash, _, _}} <- maps:to_list(maps:get(inbound, State, #{}))],
+    {reply, lists:usort(Outbound ++ Inbound), State};
 handle_call(relay_introducers, _From, State) ->
     {reply, relay_introducers(maps:get(relay_tags, State, #{})), State};
 handle_call(_Request, _From, State) ->
@@ -2637,13 +2663,13 @@ tunnel_lookup_reply(
         end,
     case i2p_tunnel_srv:pick_lookup_outbound() of
         {ok, OutTid, _Entry} ->
-            %% Builders stamp epoch-second expirations; the standard header
-            %% wants a relative millisecond lifetime.
+            %% The standard header's expiration is an absolute I2P Date in
+            %% milliseconds, not a relative lifetime.
             Wire =
                 i2p_i2np:encode_std(#{
                     type => maps:get(type, Msg),
                     msg_id => maps:get(msg_id, Msg),
-                    expiration_ms => 60_000,
+                    expiration_ms => erlang:system_time(millisecond) + 60_000,
                     body => maps:get(body, Msg)
                 }),
             reply_via_outbound(OutTid, {tunnel, FromHash, ReplyTid}, Wire);

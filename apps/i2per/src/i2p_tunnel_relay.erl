@@ -343,7 +343,7 @@ deliver_otbrm(Msg, HopInfo, Records1, State) ->
                 i2p_i2np:encode_std(#{
                     type => 11,
                     msg_id => maps:get(msg_id, GarlicMsg),
-                    expiration_ms => 60000,
+                    expiration_ms => erlang:system_time(millisecond) + 60_000,
                     body => maps:get(body, GarlicMsg)
                 }),
             TGMsg = i2p_i2np:tunnel_gateway(ReplyTunID, StdMsg),

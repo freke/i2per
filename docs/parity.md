@@ -1,22 +1,23 @@
-# Parity with i2pd: the frozen 1.0.0 target
+# Parity with i2pd: the frozen 0.1.0 target
 
 This file pins "parity with i2pd" to a dated snapshot so the target cannot
-move silently. 1.0.0 is full functionality measured against what i2pd can do
+move silently. 0.1.0 is full functionality measured against what i2pd can do
 **today**; new crypto, messages or protocol appearing in a later i2pd release
-are not in scope and do not change 1.0.0. See `3M0RBXX` for the decision and
+are not in scope and do not change 0.1.0. See `3M0RBXX` for the decision and
 `8AA3BVK` for the map that records it.
 
 ## Snapshot
 
 - **i2pd version:** 2.61.0
 - **Date taken:** 2026-10-07
-- **i2per release at snapshot:** 0.10.0
+- **i2per release at snapshot:** 0.10.0 (old numbering; see the release-numbering
+  note in `CHANGELOG.md`)
 - **Source of the capability list:** i2pd 2.61.0 release notes plus the
   capabilities exercised by `scripts/interop_i2pd.sh` and
   `docs/protocol.md`.
-- **Previous snapshot:** none — 2.61.0 is the baseline for 1.0.0. Per the header,
-  capabilities appearing in a later i2pd release do not change 1.0.0 unless
-  explicitly absorbed (see "1.0.0 material").
+- **Previous snapshot:** none — 2.61.0 is the baseline for 0.1.0. Per the header,
+  capabilities appearing in a later i2pd release do not change 0.1.0 unless
+  explicitly absorbed (see "0.1.0 material").
 
 Rows are one verdict, not prose: **done** (implemented and exercised),
 **partial** (implemented partially / bounded / off by default), or **absent**
@@ -56,7 +57,7 @@ Rows are one verdict, not prose: **done** (implemented and exercised),
 | Automatic NetDb-driven Charlie selection | done | SSU2 + peer_test + public address candidates; uniform random; one Charlie per cycle; per-Alice 60s rate limit; code-2 reject on failure; tests: `i2p_ssu2_peertest_SUITE` |
 | Peer testing | done | measured reachability ladder; a `reachable` test also discovers the external SSU2 endpoint from message 7's Address block and republishes it when no `published_host` is pinned (`7ZVJ155`); ordinary established SSU2 Data packets (i2pd path probes) are a second, corroborated discovery source (`CEAGAC5`); tests: `i2p_peertest_tests`, `i2p_ssu2_peertest_SUITE`, `i2p_ssu2_reachability_SUITE` |
 | Measured reachability | done | see `CD7ZBVH`; tests: `i2p_ssu2_reachability_SUITE` |
-| TUN interface | partial (separate app) | `i2per_tun` companion app (ADR 0001), shape (a) flow translator (SAM STREAM + RAW/DATAGRAM helpers); the packet data path is out of 1.0.0 scope - it writes raw stream payload into the packet-oriented TUN device (no TCP termination / IP synthesis; see `T57SS4F`); tests: `i2per_tun_*_tests` |
+| TUN interface | partial (separate app) | `i2per_tun` companion app (ADR 0001), shape (a) flow translator (SAM STREAM + RAW/DATAGRAM helpers); the packet data path is out of 0.1.0 scope - it writes raw stream payload into the packet-oriented TUN device (no TCP termination / IP synthesis; see `T57SS4F`); tests: `i2per_tun_*_tests` |
 | SOCKS / HTTP proxy / BOB / I2PControl | partial (separate app) | SOCKS and HTTP proxy implemented and shipped as `i2per_proxy`; BOB protocol and I2PControl not implemented (I2PControl is 3.x work, see `TZFYB9R`); tests: `i2per_proxy_*_tests` |
 | In-built status monitor | partial (separate app) | `i2per_status` is a read-only HTTP view of a running router, deliberately not started with the router and not in the release artifact (`rebar.config` prod release); held fields rendered (peers/tunnels/netdb/config/SAM), derived rates and reachability ladder; absent: graceful shutdown, non-SAM service rows, peer-test error reasons; tests: `i2per_status_SUITE`, `i2per_status_service_SUITE` and the `i2per_status_*` eunit modules |
 | UPnP / NAT traversal service | partial | core module `i2p_upnp_srv`, started under `i2p_optional_sup` when enabled (off by default, hot-switchable); SSDP discovery, SOAP port mapping with renewal, `GetExternalIPAddress` discovery, and automatic rebuild/republish of the RouterInfo over the gateway's external address (NTCP2 and SSU2) unless app env `i2per` -> `published_host` pins one; `i2p_upnp_srv_tests` covers the switch, status and failure surface and drives the SSDP/SOAP wire path hermetically against a fake SSDP responder and SOAP gateway (discovery, Add and renew mappings, GetExternalIPAddress, DeletePortMapping on shutdown, external-address hand-off to `i2p_peer`; the rebuild/republish half is in `i2p_peer_tests`), while a run against a real gateway remains manual; tests: `i2p_upnp_srv_tests`, `i2p_identity_tests`, `i2p_peer_tests` |
@@ -67,10 +68,10 @@ Rows are one verdict, not prose: **done** (implemented and exercised),
 | Exploratory tunnel pools | done | optional short-hop NetDb lookup pool (`tunnel_pool.exploratory`, `exploratory_hops`; off without the key), kept at size per direction, preferred for lookups and reply paths; tests: `i2p_tunnel_srv_exploratory_SUITE`, `i2p_lookup_srv_SUITE` (`exploratory_pool_used_for_lookup`), `i2p_config_srv_tests` |
 | RouterInfo / key-certificate verification | done | `i2p_router_info` parses and verifies the Ed25519 signature (rejecting bad signatures, unreachable/non-published addresses, netid mismatch, missing router.version); `i2p_keys` parses identity certificates (KEY and NULL, unknown types rejected); tests: `i2p_router_info_tests`, `i2p_keys_tests` |
 
-## Post-1.0.0: i2pd 2.61 capabilities excluded from 1.0.0
+## Post-0.1.0: i2pd 2.61 capabilities excluded from 0.1.0
 
 These capabilities exist in the frozen i2pd 2.61.0 target but are not part of
-1.0.0. Each is recorded with its current verdict and the reason, so the
+0.1.0. Each is recorded with its current verdict and the reason, so the
 exclusion is explicit rather than silent. The work to close them is tracked in
 `TZFYB9R`, except where a row names a more specific ticket. Verdicts mean the
 same as above: **done**, **partial** (bounded, or only part of the capability),
@@ -78,7 +79,7 @@ or **absent**.
 
 | Capability | Verdict | Reason |
 |---|---|---|
-| SSU2 post-quantum (ML-KEM) handshake v3/v4 | absent | no ML-KEM handshake in SSU2; new crypto, out of scope for 1.0.0 (`TZFYB9R`; the NTCP2 side is `XGZ21KV`) |
+| SSU2 post-quantum (ML-KEM) handshake v3/v4 | absent | no ML-KEM handshake in SSU2; new crypto, out of scope for 0.1.0 (`TZFYB9R`; the NTCP2 side is `XGZ21KV`) |
 | Offline signing keys (LeaseSet2 flag `0x0001`, streaming `OFFLINE_SIGNATURE`) | absent | both are rejected on decode (`i2p_leaset`, `i2p_streaming`); Datagram2 offline signatures are supported |
 | Blinded / encrypted LeaseSet client use | partial | type 5 is stored and served verbatim; blinding and decryption are not implemented and the blinded flag `0x04` is rejected |
 | UDP tunnels (udpclient / udpserver) | absent | server tunnels publish TCP services only; SAM datagram covers client-side apps |
@@ -93,9 +94,9 @@ or **absent**.
 | Websocks | absent | not implemented |
 | HTTP proxy extras (outproxy, address helper, persistent keys, shared destination, tunnel length/quantity tuning) | partial | SOCKS and HTTP relays exist in `i2per_proxy`; the extras are not implemented |
 
-## 1.0.0 material explicitly listed
+## 0.1.0 material explicitly listed
 
-None as of 0.10.0: operator console shipped as a companion app; `i2per_tun` ships as a companion app but its packet data path is out of 1.0.0 scope (flow translator writes raw stream payload to a packet-oriented device; no TCP termination / IP synthesis - see `T57SS4F`); LeaseSet v1 / EncryptedLeaseSet / MetaLeaseSet partials are bounded by design (publishing not supported) and tracked in their rows above; BOB / I2PControl and the TUN packet data path are out of 1.0.0 scope.
+None as of 0.10.0 (old numbering): operator console shipped as a companion app; `i2per_tun` ships as a companion app but its packet data path is out of 0.1.0 scope (flow translator writes raw stream payload to a packet-oriented device; no TCP termination / IP synthesis - see `T57SS4F`); LeaseSet v1 / EncryptedLeaseSet / MetaLeaseSet partials are bounded by design (publishing not supported) and tracked in their rows above; BOB / I2PControl and the TUN packet data path are out of 0.1.0 scope.
 
 ## Freshness
 

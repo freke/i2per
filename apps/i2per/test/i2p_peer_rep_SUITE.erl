@@ -15,6 +15,7 @@
     absent_server_noops/1,
     unknown_peer_not_avoided/1,
     below_threshold_not_avoided/1,
+    build_failures_avoid_hop/1,
     successes_balance_failures/1,
     protected_peer_never_avoided/1,
     status_reports_avoidance/1,
@@ -37,6 +38,7 @@ all() ->
         absent_server_noops,
         unknown_peer_not_avoided,
         below_threshold_not_avoided,
+        build_failures_avoid_hop,
         successes_balance_failures,
         protected_peer_never_avoided,
         status_reports_avoidance,
@@ -96,6 +98,16 @@ below_threshold_not_avoided(_Config) ->
     ?assertEqual(ok, i2p_peer_rep:connect_failed(Hash)),
     ?assertEqual(false, i2p_peer_rep:avoided(Hash)),
     ?assertEqual(ok, i2p_peer_rep:connect_failed(Hash)),
+    ?assertEqual(true, i2p_peer_rep:avoided(Hash)),
+    #{Hash := Rep} = i2p_peer_rep:snapshot(),
+    ?assertEqual(3, maps:get(fail, Rep)).
+
+%% A hop that never answers a build is as bad as a peer that refuses
+%% connections: `build_failed/1` feeds the same `fail` counter, so hop
+%% selection skips it once the avoidance rule is met.
+build_failures_avoid_hop(_Config) ->
+    Hash = rand_hash(),
+    lists:foreach(fun(_) -> i2p_peer_rep:build_failed(Hash) end, lists:seq(1, 3)),
     ?assertEqual(true, i2p_peer_rep:avoided(Hash)),
     #{Hash := Rep} = i2p_peer_rep:snapshot(),
     ?assertEqual(3, maps:get(fail, Rep)).

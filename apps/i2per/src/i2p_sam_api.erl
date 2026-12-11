@@ -88,7 +88,7 @@ naming_lookup(Name) when is_binary(Name) ->
         {error, Reason} ->
             %% Fall back to treating the input as an already-encoded
             %% destination: validate it parses, then echo it back.
-            case i2p_keys:from_b64(Name) of
+            case i2p_keys:from_b64_destination(Name) of
                 {ok, _Identity} ->
                     {ok, Name};
                 {error, _} ->

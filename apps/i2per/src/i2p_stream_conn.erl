@@ -729,7 +729,7 @@ verify_signature_and_from(Pkt, S) ->
             undefined -> exit({protocol_error, missing_from_option});
             F -> F
         end,
-    Id = expect_ok(i2p_keys:parse(FromBin), unparsable_destination),
+    Id = expect_ok(i2p_keys:parse_destination(FromBin), unparsable_destination),
     Pub = i2p_keys:signing_key(Id),
     Hash = i2p_keys:hash(Id),
     ok = expect(i2p_streaming:verify(Pkt, Pub), invalid_packet_signature),

@@ -96,7 +96,7 @@ jobs:
 
       - name: The tag agrees with the app version
         # One fact about what we are shipping, said once. If the tag says
-        # v0.2.0 while i2per.app.src says 0.1.0, the MANIFEST would record a
+        # v0.0.10 while i2per.app.src says 0.0.11, the MANIFEST would record a
         # truth the tag's name denies.
         if: steps.version.outputs.tag != ''
         run: |

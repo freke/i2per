@@ -313,7 +313,7 @@ parse_impl(Bin) ->
                     IdentityBin =
                         <<Keys:?KEYS_REGION_SIZE/binary, CertType:8, CertLen:16/big,
                             CertPayload/binary>>,
-                    case i2p_keys:parse(IdentityBin) of
+                    case i2p_keys:parse_destination(IdentityBin) of
                         {ok, Identity} ->
                             parse_body(Identity, Rest, Bin);
                         {error, Reason} ->

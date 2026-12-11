@@ -658,7 +658,7 @@ send_tunnel_test(TunnelID, Map, #{inbound := Inbound, tunnel_tests := Tests} = S
                     #{
                         type => i2p_i2np:type_delivery_status(),
                         msg_id => TestID,
-                        expiration_ms => 60_000,
+                        expiration_ms => erlang:system_time(millisecond) + 60_000,
                         body => <<TestID/binary, NowMs:64/big>>
                     }
                 ),

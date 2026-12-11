@@ -1,12 +1,13 @@
 -module(i2p_garlic).
 
 -moduledoc """
-Garlic message encryption layer for ECIES-X25519.
+Garlic message encryption layer for I2P destinations and routers.
 
 Implements the ECIES garlic format used by i2pd: short cloves with embedded
 delivery instructions, TLV payload blocks, and router-directed encryption
 via the Noise N handshake pattern with a custom protocol name (no null
-terminator).
+terminator). It also implements the classic ElGamal/AES destination format
+(`f:wrap_elgamal/3`) that Ed25519 + ElGamal destinations still require.
 
 ## Wire format
 
@@ -71,6 +72,7 @@ Cloves = i2p_garlic:extract_cloves(Blocks).
     clove_message/1,
     wrap_router/2, wrap_router/3,
     unwrap_router/2,
+    wrap_elgamal/3,
     wrap_existing_session/3,
     unwrap_existing_session/3,
     dispatch_db_message/2
@@ -576,3 +578,79 @@ noise_n_garlic_init(StaticPub) ->
     {H0, Ck0} = i2p_crypto:noise_n_initialize(),
     H1 = i2p_crypto:mixhash(H0, StaticPub),
     {H1, Ck0}.
+
+%%%%%%% ElGamal/AES Destination Wrap %%%%%%%
+
+%% Classic destination garlic (I2P's ElGamal/AES format, i2pd's
+%% ElGamalAESSession): a 514-byte ElGamal block carrying the AES session key
+%% and pre-IV, then an AES-256-CBC block holding the garlic payload.
+
+% delivery type 2 (destination) bsl 5
+-define(ELGAMAL_DELIVERY_DESTINATION, 16#40).
+-define(ELGAMAL_PLAINTEXT_LEN, 222).
+-define(ELGAMAL_CLOVE_EXPIRATION_MS, 8000).
+
+-doc """
+Wrap one I2NP message for a classic Ed25519 + ElGamal destination.
+
+The ElGamal/AES format a crypto type 0 destination expects: a random 32-byte
+AES session key and 32-byte pre-IV are encrypted to the destination's
+256-byte ElGamal key, and the garlic payload is AES-256-CBC encrypted under
+that session key with the IV derived from the pre-IV. The payload carries one
+destination-delivery clove holding `MsgBin` (a complete I2NP message) plus the
+garlic trailer (certificate, message ID, expiration).
+
+Session tags are not reused: every message sends the full ElGamal block, which
+the format allows (i2pd does the same when its tag queue is empty) at the cost
+of one modular exponentiation per message.
+
+Input: `DestElgPub` - the 256-byte ElGamal encryption key; `DestHash` - the
+destination hash for the clove's delivery instructions; `MsgBin` - the I2NP
+message to carry.
+Output: the Garlic Message body `length(4) ‖ ElGamalBlock(514) ‖ AESBlock`.
+""".
+-spec wrap_elgamal(i2p_elgamal:public_key(), i2p_crypto:hash(), binary()) -> binary().
+wrap_elgamal(DestElgPub, DestHash, MsgBin) when
+    byte_size(DestElgPub) =:= 256, byte_size(DestHash) =:= 32
+->
+    SessionKey = crypto:strong_rand_bytes(32),
+    PreIV = crypto:strong_rand_bytes(32),
+    <<IV:16/binary, _/binary>> = crypto:hash(sha256, PreIV),
+    Plain = <<SessionKey/binary, PreIV/binary, 0:((?ELGAMAL_PLAINTEXT_LEN - 64) * 8)>>,
+    ElgBlock = i2p_elgamal:encrypt(DestElgPub, Plain),
+    Payload = elgamal_payload(DestHash, MsgBin),
+    AesBlock = elgamal_aes_block(SessionKey, IV, Payload),
+    <<(byte_size(ElgBlock) + byte_size(AesBlock)):32/big, ElgBlock/binary, AesBlock/binary>>.
+
+%% One destination-delivery clove, then the garlic trailer: a 3-byte
+%% certificate, the 4-byte message ID and the 8-byte expiration.
+elgamal_payload(DestHash, MsgBin) ->
+    Expiration = erlang:system_time(millisecond) + ?ELGAMAL_CLOVE_EXPIRATION_MS,
+    Clove = <<
+        ?ELGAMAL_DELIVERY_DESTINATION:8,
+        DestHash/binary,
+        MsgBin/binary,
+        (crypto:strong_rand_bytes(4))/binary,
+        Expiration:64/big,
+        0:24
+    >>,
+    <<
+        1:8,
+        Clove/binary,
+        0:24,
+        (crypto:strong_rand_bytes(4))/binary,
+        Expiration:64/big
+    >>.
+
+%% tag count(2, none) ‖ payload size(4) ‖ payload hash(32) ‖ flag(1) ‖ payload,
+%% zero-padded to the AES block size.
+elgamal_aes_block(SessionKey, IV, Payload) ->
+    Hash = crypto:hash(sha256, Payload),
+    Block = <<0:16, (byte_size(Payload)):32/big, Hash/binary, 0:8, Payload/binary>>,
+    i2p_crypto:aes256cbc_encrypt(SessionKey, IV, zero_pad_16(Block)).
+
+zero_pad_16(Bin) ->
+    case byte_size(Bin) rem 16 of
+        0 -> Bin;
+        Rem -> <<Bin/binary, 0:((16 - Rem) * 8)>>
+    end.
