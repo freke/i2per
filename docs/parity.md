@@ -67,6 +67,32 @@ Rows are one verdict, not prose: **done** (implemented and exercised),
 | Exploratory tunnel pools | done | optional short-hop NetDb lookup pool (`tunnel_pool.exploratory`, `exploratory_hops`; off without the key), kept at size per direction, preferred for lookups and reply paths; tests: `i2p_tunnel_srv_exploratory_SUITE`, `i2p_lookup_srv_SUITE` (`exploratory_pool_used_for_lookup`), `i2p_config_srv_tests` |
 | RouterInfo / key-certificate verification | done | `i2p_router_info` parses and verifies the Ed25519 signature (rejecting bad signatures, unreachable/non-published addresses, netid mismatch, missing router.version); `i2p_keys` parses identity certificates (KEY and NULL, unknown types rejected); tests: `i2p_router_info_tests`, `i2p_keys_tests` |
 
+## Post-1.0.0: i2pd 2.61 capabilities excluded from 1.0.0
+
+These capabilities exist in the frozen i2pd 2.61.0 target but are not part of
+1.0.0. Each is recorded with its current verdict and the reason, so the
+exclusion is explicit rather than silent. The work to close them is tracked in
+`TZFYB9R`, except where a row names a more specific ticket. Verdicts mean the
+same as above: **done**, **partial** (bounded, or only part of the capability),
+or **absent**.
+
+| Capability | Verdict | Reason |
+|---|---|---|
+| SSU2 post-quantum (ML-KEM) handshake v3/v4 | absent | no ML-KEM handshake in SSU2; new crypto, out of scope for 1.0.0 (`TZFYB9R`; the NTCP2 side is `XGZ21KV`) |
+| Offline signing keys (LeaseSet2 flag `0x0001`, streaming `OFFLINE_SIGNATURE`) | absent | both are rejected on decode (`i2p_leaset`, `i2p_streaming`); Datagram2 offline signatures are supported |
+| Blinded / encrypted LeaseSet client use | partial | type 5 is stored and served verbatim; blinding and decryption are not implemented and the blinded flag `0x04` is rejected |
+| UDP tunnels (udpclient / udpserver) | absent | server tunnels publish TCP services only; SAM datagram covers client-side apps |
+| Transport proxies (`ntcp2.proxy`, `ssu2.proxy`) | absent | no proxy option in either transport |
+| IPv6 dual-stack | partial | the SSU2 listener opens a v4/v6 socket pair and the address policy handles both families, but only one address is published and hostname resolution is IPv4-only (`inet:getaddrs(..., inet)`); NTCP2 binds a single listen address |
+| Shared local destination | absent | each SAM session owns its destination |
+| Router family / trust / hidden | absent | no operator configuration for them; the hidden cap is only used to filter peers during tunnel selection |
+| NTP time sync | absent | time comes from the OS; uptime is monotonic |
+| Yggdrasil meshnet transport | absent | not implemented |
+| BOB / I2PControl | absent | not implemented (see the proxy row above) |
+| Torrents client service | absent | not implemented |
+| Websocks | absent | not implemented |
+| HTTP proxy extras (outproxy, address helper, persistent keys, shared destination, tunnel length/quantity tuning) | partial | SOCKS and HTTP relays exist in `i2per_proxy`; the extras are not implemented |
+
 ## 1.0.0 material explicitly listed
 
 None as of 0.10.0: operator console shipped as a companion app; `i2per_tun` ships as a companion app but its packet data path is out of 1.0.0 scope (flow translator writes raw stream payload to a packet-oriented device; no TCP termination / IP synthesis - see `T57SS4F`); LeaseSet v1 / EncryptedLeaseSet / MetaLeaseSet partials are bounded by design (publishing not supported) and tracked in their rows above; BOB / I2PControl and the TUN packet data path are out of 1.0.0 scope.
