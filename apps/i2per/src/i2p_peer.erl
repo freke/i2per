@@ -123,6 +123,8 @@ i2p_peer:stop().
     dialed/0,
     router_hash/0,
     register_pending_reply/2,
+    register_lookup_reply/1,
+    deliver_lookup_reply/1,
     db_lookup_reply_unwrap/2,
     handle_db_lookup_reply/4,
     stop/0
@@ -613,6 +615,10 @@ handle_cast({apply_external_address, IpBin, Port}, State) ->
 handle_cast({advertise_introducers, Introducers}, State) ->
     Local = i2p_identity:set_ssu2_introducers(maps:get(local, State), Introducers),
     {noreply, floodfill_publish(State#{local := Local})};
+handle_cast({register_lookup_reply, Keys}, State) ->
+    {noreply, register_pending_reply(Keys, State)};
+handle_cast({lookup_reply_garlic, GarlicBody}, State) ->
+    {noreply, handle_tunnel_lookup_reply(GarlicBody, State)};
 handle_cast({send_when_ready, PeerHash, Msg}, State) ->
     case peer_status(PeerHash, State) of
         connected ->
@@ -1868,6 +1874,8 @@ unwrap_ssu2_exit({shutdown, {handshake_timeout, Phase}}) ->
     {handshake_timeout, Phase};
 unwrap_ssu2_exit({shutdown, {retry_rejected, Reason}}) ->
     {retry_rejected, Reason};
+unwrap_ssu2_exit({shutdown, {peer_fault, Cause}}) ->
+    {peer_fault, Cause};
 unwrap_ssu2_exit(Reason) ->
     Reason.
 
@@ -2215,7 +2223,27 @@ handle_frame(ConnPid, Payload, State) ->
             State
     end.
 
-handle_block(ConnPid, Transport, #{type := 3, data := Data}, State) ->
+handle_block(ConnPid, Transport, Block, State) ->
+    %% Peer input is untrusted: a block that does not make sense is a
+    %% warning and a drop, never a crash in the shared peer manager.
+    try
+        handle_block_inner(ConnPid, Transport, Block, State)
+    catch
+        Class:Reason:Stack ->
+            logger:warning(
+                "dropped inbound I2NP block that did not make sense: transport=~p block=~p ~p:~p~n~p",
+                [
+                    Transport,
+                    maps:get(type, Block, undefined),
+                    Class,
+                    Reason,
+                    lists:sublist(Stack, 3)
+                ]
+            ),
+            State
+    end.
+
+handle_block_inner(ConnPid, Transport, #{type := 3, data := Data}, State) ->
     case i2p_i2np:decode(Data) of
         {ok, #{type := 1, body := Body, msg_id := MsgID}} ->
             handle_db_store(ConnPid, MsgID, Body, State);
@@ -2241,7 +2269,7 @@ handle_block(ConnPid, Transport, #{type := 3, data := Data}, State) ->
             stop_conn(ConnPid),
             State
     end;
-handle_block(_ConnPid, _Transport, _Block, State) ->
+handle_block_inner(_ConnPid, _Transport, _Block, State) ->
     State.
 
 -doc """
@@ -2810,8 +2838,7 @@ register_pending_reply(#{reply_key := Key, reply_tag := Tag}, State) ->
         State
     ).
 
-%% `prune_pending_replies/2` — drop entries past `?ECIES_REPLY_TTL_MS`, then
-%% the oldest beyond `?ECIES_REPLY_MAX`: lookups outpace replies under a
+%% `prune_pending_replies/2` — drop entries past `?ECIES_REPLY_TTL_MS`, then%% the oldest beyond `?ECIES_REPLY_MAX`: lookups outpace replies under a
 %% flaky path, so the table must not grow without bound.
 -spec prune_pending_replies(map(), integer()) -> map().
 prune_pending_replies(Table, Now) ->
@@ -2826,6 +2853,39 @@ prune_pending_replies(Table, Now) ->
         false ->
             Pruned
     end.
+
+-doc """
+Record the reply keys of a DatabaseLookup that requested an ECIES reply.
+
+The lookup orchestrator (`m:i2p_lookup_srv`) is a separate process from this
+manager, so it hands the keys over and the table stays here, where the
+returning garlic is opened. A no-op when the manager is not running: a cast
+to an absent name is discarded, which is what a lookup sent while the router
+is shutting down should do.
+
+Input: `Keys` - `t:i2p_i2np:db_lookup_ecies/0`.
+Output: `ok`.
+""".
+-spec register_lookup_reply(i2p_i2np:db_lookup_ecies()) -> ok.
+register_lookup_reply(Keys) ->
+    gen_server:cast(?MODULE, {register_lookup_reply, Keys}).
+
+-doc """
+Offer an inbound garlic to the pending ECIES lookup replies.
+
+Called by the tunnel manager when garlic arriving at our inbound endpoint
+does not open under the router key: a lookup reply is encrypted to a session
+key we generated, not to the router. The unwrap happens in this process
+because the pending table lives in its state; a garlic that opens is handed
+back to the tunnel manager, whose clove dispatcher stores it and wakes the
+lookup, exactly as for a directly delivered reply.
+
+Input: `GarlicBody` - the I2NP body of the incoming type-11 message.
+Output: `ok`.
+""".
+-spec deliver_lookup_reply(binary()) -> ok.
+deliver_lookup_reply(GarlicBody) ->
+    gen_server:cast(?MODULE, {lookup_reply_garlic, GarlicBody}).
 
 -doc """
 Open an incoming Garlic body as the encrypted reply to one of our lookups.
@@ -2888,6 +2948,20 @@ handle_db_lookup_reply(ConnPid, Transport, Msg, State) ->
             end;
         error ->
             forward_to_tunnel(ConnPid, Msg, State),
+            State
+    end.
+
+%% handle_tunnel_lookup_reply/2 - an ECIES reply that arrived through our
+%% inbound tunnel. The garlic is opened here because the pending keys live in
+%% this process; the cloves go back to the tunnel manager, whose dispatcher
+%% stores the entry and wakes the waiting lookup.
+-spec handle_tunnel_lookup_reply(binary(), map()) -> map().
+handle_tunnel_lookup_reply(GarlicBody, State) ->
+    case db_lookup_reply_unwrap(GarlicBody, State) of
+        {ok, Cloves, State1} ->
+            i2p_tunnel_srv:dispatch_reply_cloves(Cloves),
+            State1;
+        error ->
             State
     end.
 

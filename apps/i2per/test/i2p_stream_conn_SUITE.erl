@@ -20,7 +20,7 @@
     peer_max_packet_size_limits_outbound_mtu/1,
     missing_peer_max_packet_size_uses_java_default/1,
     low_peer_max_packet_size_is_clamped/1,
-    zero_peer_max_packet_size_is_rejected/1,
+    zero_peer_max_packet_size_closes_connection/1,
     missing_syn_max_packet_size_uses_java_default/1,
     low_syn_max_packet_size_is_clamped/1,
     zero_syn_max_packet_size_is_rejected/1,
@@ -30,7 +30,7 @@
     loss_fast_retransmit/1,
     duplicate_syn_gets_reanswered/1,
     close_handshake_notifies_both_owners/1,
-    malformed_packet_kills_connection/1,
+    malformed_packet_closes_connection/1,
     unsigned_close_is_refused/1,
     wrong_replay_hash_syn_refused/1,
     tampered_syn_refused/1,
@@ -51,7 +51,7 @@ all() ->
         peer_max_packet_size_limits_outbound_mtu,
         missing_peer_max_packet_size_uses_java_default,
         low_peer_max_packet_size_is_clamped,
-        zero_peer_max_packet_size_is_rejected,
+        zero_peer_max_packet_size_closes_connection,
         missing_syn_max_packet_size_uses_java_default,
         low_syn_max_packet_size_is_clamped,
         zero_syn_max_packet_size_is_rejected,
@@ -61,7 +61,7 @@ all() ->
         loss_fast_retransmit,
         duplicate_syn_gets_reanswered,
         close_handshake_notifies_both_owners,
-        malformed_packet_kills_connection,
+        malformed_packet_closes_connection,
         unsigned_close_is_refused,
         wrong_replay_hash_syn_refused,
         tampered_syn_refused,
@@ -405,12 +405,14 @@ low_peer_max_packet_size_is_clamped(_Config) ->
     {ok, LastPacket} = i2p_streaming:decode(LastWire),
     ?assertEqual(88, byte_size(i2p_streaming:payload(LastPacket))).
 
-zero_peer_max_packet_size_is_rejected(_Config) ->
+zero_peer_max_packet_size_closes_connection(_Config) ->
     {ConnA, _ConnB, SynAckWire, _TagA} = modified_syn_ack_pair(#{}, fun(Pkt) ->
         Pkt#{max_packet_size => 0}
     end),
     i2p_stream_conn:handle_packet(ConnA, SynAckWire),
-    {protocol_error, invalid_max_packet_size} = await_exit(ConnA).
+    %% A peer fault is a warning and a clean shutdown, never a crash: the
+    %% reason still rides on the exit for whoever observes the stream.
+    {shutdown, {peer_fault, invalid_max_packet_size}} = await_exit(ConnA).
 
 missing_syn_max_packet_size_uses_java_default(_Config) ->
     {ok, ConnB, TagB} = modified_syn_pair(
@@ -529,11 +531,11 @@ close_handshake_notifies_both_owners(_Config) ->
     ?assertEqual(ConnA, await_closed(ConnA)),
     normal = await_exit(ConnA).
 
-malformed_packet_kills_connection(_Config) ->
+malformed_packet_closes_connection(_Config) ->
     S = pair(#{}),
     ConnA = maps:get(a, S),
     i2p_stream_conn:handle_packet(ConnA, <<1, 2, 3>>),
-    {protocol_error, {malformed_packet, truncated_header}} = await_exit(ConnA).
+    {shutdown, {peer_fault, {malformed_packet, truncated_header}}} = await_exit(ConnA).
 
 unsigned_close_is_refused(_Config) ->
     S = pair(#{}),
@@ -548,7 +550,7 @@ unsigned_close_is_refused(_Config) ->
         flags => i2p_streaming:flag_close()
     }),
     i2p_stream_conn:handle_packet(ConnB, Forged),
-    {protocol_error, unsigned_or_invalid_control_packet} = await_exit(ConnB).
+    {shutdown, {peer_fault, unsigned_or_invalid_control_packet}} = await_exit(ConnB).
 
 wrong_replay_hash_syn_refused(_Config) ->
     A = make_dest(),

@@ -225,10 +225,11 @@ ls2_store_and_lookup(_Config) ->
         {CB, {lookup, #{type := exploratory}}} = await_frame(),
         {store, _} = recv_db_store(CB),
         %% A LeaseSet2 for a fresh destination, stored into A's NetDb.
-        %% end_date is 32-bit on wire; pre-truncate to match the roundtrip.
+        %% end_date is 4 bytes of SECONDS on the wire; use whole seconds so
+        %% the roundtrip is exact.
         {DIdent, DSeed} = dest(),
         DestHash = i2p_keys:hash(DIdent),
-        EndMs = (now_ms() + 60 * 1000) band 16#FFFFFFFF,
+        EndMs = (now_ms() div 1000 + 60) * 1000,
         Lease = #{gateway => BHash, tunnel_id => 0, end_date => EndMs},
         LS = i2p_leaset:build(DIdent, now_sec(), 7, [Lease], DSeed),
         send_ls_store(CB, DestHash, LS),

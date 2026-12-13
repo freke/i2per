@@ -18,7 +18,7 @@ leases ‖ signature`, from the
 ```
 identity       KeysAndCert, variable length (391 bytes for X25519 + Ed25519)
 published      4 bytes big-endian, seconds since epoch
-expires        2 bytes big-endian, lifetime in days
+expires        2 bytes big-endian, lifetime in seconds
 flags          2 bytes big-endian (0 = standard, published LeaseSet)
 properties     Mapping (2-byte size + pairs; 00 00 when empty)
 numKeys        1 byte, number of encryption keys (1 here)
@@ -82,10 +82,9 @@ Msg = i2p_i2np:db_store(Key, i2p_leaset:store_type(), 0, undefined, Bin),
 -define(FLAG_OFFLINE, 16#01).
 -define(FLAG_UNPUBLISHED, 16#02).
 -define(FLAG_BLINDED, 16#04).
--define(SECONDS_PER_DAY, 86400).
+-define(EXPIRE_THRESHOLD, 12 * 60).
 %% i2pd LeaseSet.hpp: LEASESET_EXPIRATION_TIME_THRESHOLD = 12*60*1000 ms — a
 %% lease set counts as usable until this long past its published lifetime.
--define(EXPIRE_THRESHOLD, 12 * 60).
 %% Future-tolerance matches the NetDb RouterInfo window (2 minutes).
 -define(FUTURE_TOLERANCE, 2 * 60).
 
@@ -107,9 +106,13 @@ byte) plus the extracted fields.
 
 -doc """
 A single lease: the 32-byte tunnel gateway hash, the 4-byte tunnel ID (0 for a
-direct gateway) and the `end_date` in ms since epoch. Like i2pd/Java, the
-wire field is 32 bits and wraps in 2106; `build/6` truncates the value with
-`EndDate band 16#FFFFFFFF`, and `decode/1` returns the truncated value.
+direct gateway) and the `end_date` in ms since epoch.
+
+The wire field is 4 bytes of SECONDS since epoch (i2pd reads it as
+`bufbe32toh(...)*1000` and writes `htobe32buf(..., ts)` with `ts` in seconds),
+so it wraps in 2106. This map keeps milliseconds for consistency with the rest
+of the router: `build/6` writes `EndDate div 1000` and `decode/1` returns
+`EndDate * 1000`.
 """.
 -type lease() :: #{
     gateway := i2p_crypto:hash(),
@@ -131,7 +134,7 @@ store_type() -> ?STORE_TYPE_LEASESET2.
 Build and sign a standard LeaseSet2.
 
 Input: `Identity` — the Destination identity; `PublishedSec` — publish time in
-seconds since epoch; `ExpiresDays` — lifetime in days (16-bit); `Properties` —
+seconds since epoch; `ExpiresSeconds` — lifetime in seconds (16-bit); `Properties` —
 the LeaseSet Mapping (empty `#{}` allowed); `Leases` — up to 16
 `t:lease/0` entries; `SigningSeed` — the Ed25519 seed whose public key matches
 `Identity`'s signing key.
@@ -147,13 +150,13 @@ key) and flags 0.
     [lease()],
     i2p_crypto:ed25519_seed()
 ) -> lease_set().
-build(Identity, PublishedSec, ExpiresDays, Properties, Leases, SigningSeed) when
+build(Identity, PublishedSec, ExpiresSeconds, Properties, Leases, SigningSeed) when
     is_integer(PublishedSec),
     PublishedSec >= 0,
     PublishedSec =< 16#FFFFFFFF,
-    is_integer(ExpiresDays),
-    ExpiresDays >= 0,
-    ExpiresDays =< 16#FFFF,
+    is_integer(ExpiresSeconds),
+    ExpiresSeconds >= 0,
+    ExpiresSeconds =< 16#FFFF,
     is_map(Properties),
     is_list(Leases),
     length(Leases) =< ?MAX_NUM_LEASES
@@ -161,7 +164,7 @@ build(Identity, PublishedSec, ExpiresDays, Properties, Leases, SigningSeed) when
     Head = <<
         (i2p_keys:to_binary(Identity))/binary,
         PublishedSec:32/big,
-        ExpiresDays:16/big,
+        ExpiresSeconds:16/big,
         0:16/big,
         (i2p_router_info:encode_mapping(Properties))/binary
     >>,
@@ -175,14 +178,14 @@ build(Identity, PublishedSec, ExpiresDays, Properties, Leases, SigningSeed) when
         binary => <<Body/binary, Signature/binary>>,
         identity => Identity,
         published => PublishedSec,
-        expires => ExpiresDays,
+        expires => ExpiresSeconds,
         flags => 0,
         properties => Properties,
         leases => Leases,
         keys => [#{enc_type => ?CRYPT_TYPE_X25519, key => CryptoKey}],
         signature => Signature
     };
-build(_Identity, _PublishedSec, _ExpiresDays, _Properties, _Leases, _SigningSeed) ->
+build(_Identity, _PublishedSec, _ExpiresSeconds, _Properties, _Leases, _SigningSeed) ->
     error(badarg).
 
 -doc """
@@ -198,8 +201,8 @@ Input: as `f:build/6` minus `Properties`. Output: a `t:lease_set/0` whose
     [lease()],
     i2p_crypto:ed25519_seed()
 ) -> lease_set().
-build(Identity, PublishedSec, ExpiresDays, Leases, SigningSeed) ->
-    build(Identity, PublishedSec, ExpiresDays, #{}, Leases, SigningSeed).
+build(Identity, PublishedSec, ExpiresSeconds, Leases, SigningSeed) ->
+    build(Identity, PublishedSec, ExpiresSeconds, #{}, Leases, SigningSeed).
 
 -doc """
 Parse and verify a LeaseSet2.
@@ -240,7 +243,7 @@ identity(#{identity := Identity}) ->
 published(#{published := Published}) ->
     Published.
 
--doc "Return the lifetime in days (16-bit).".
+-doc "Return the lifetime in seconds (16-bit).".
 -spec expires(lease_set()) -> 0..16#FFFF.
 expires(#{expires := Expires}) ->
     Expires.
@@ -293,7 +296,7 @@ valid(#{published := Published}, NowSec) when
 valid(#{published := Published, expires := Expires}, NowSec) when
     is_integer(NowSec),
     NowSec >= 0,
-    Published + Expires * ?SECONDS_PER_DAY + ?EXPIRE_THRESHOLD < NowSec
+    Published + Expires + ?EXPIRE_THRESHOLD < NowSec
 ->
     {error, expired};
 valid(#{published := _, expires := _}, NowSec) when is_integer(NowSec), NowSec >= 0 ->
@@ -419,7 +422,8 @@ parse_leases(
 ) when Num > 0 ->
     case parse_leases(Rest, Num - 1) of
         {ok, Leases, Rest2} ->
-            Lease = #{gateway => Gateway, tunnel_id => TunnelID, end_date => EndDate},
+            %% Seconds on the wire, milliseconds in the map.
+            Lease = #{gateway => Gateway, tunnel_id => TunnelID, end_date => EndDate * 1000},
             {ok, [Lease | Leases], Rest2};
         error ->
             error
@@ -436,7 +440,7 @@ encode_lease(#{gateway := Gateway, tunnel_id := TunnelID, end_date := EndDate}) 
     is_integer(EndDate),
     EndDate >= 0
 ->
-    <<Gateway/binary, TunnelID:32/big, (EndDate band 16#FFFFFFFF):32/big>>;
+    <<Gateway/binary, TunnelID:32/big, (EndDate div 1000):32/big>>;
 encode_lease(_) ->
     error(badarg).
 

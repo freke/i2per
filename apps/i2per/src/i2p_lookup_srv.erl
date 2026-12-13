@@ -386,11 +386,30 @@ next_target(Key, P) ->
 %% changed rather than a green one on the give-up path beside it.
 -spec send_lookup(pending(), i2p_crypto:hash(), i2p_crypto:hash(), i2p_crypto:hash()) ->
     ok | error.
-send_lookup(P, Key, Target, OurHash) ->
+send_lookup(P, Key, Target, _OurHash) ->
     case i2p_tunnel_srv:pick_lookup_inbound() of
-        {ok, RecvTid, _InEntry} ->
+        {ok, _RecvTid, InEntry} ->
+            %% The reply fields name the reply tunnel's GATEWAY, not us: the
+            %% responder sends a TunnelGateway to that router with that hop's
+            %% receive ID, and the tunnel carries it to us as the endpoint
+            %% (i2pd: replyTunnel->GetNextIdentHash() / GetNextTunnelID()).
+            %% Using our own hash and endpoint ID sends the reply to a tunnel
+            %% ID we are not the gateway of, where it is dropped.
+            ReplyGw = hd(maps:get(router_hashes, InEntry)),
+            ReplyTid = hd(maps:get(tunnel_ids, InEntry)),
+            %% Request an ECIES-encrypted reply, as i2pd does: the responder
+            %% wraps its answer in a garlic session for these keys, and the
+            %% peer manager holds the pending key so it can open it when it
+            %% comes back through our inbound tunnel.
+            ReplyKeys = #{
+                reply_key => crypto:strong_rand_bytes(32),
+                reply_tag => crypto:strong_rand_bytes(8)
+            },
+            ok = i2p_peer:register_lookup_reply(ReplyKeys),
             Flag = flag_for(maps:get(kind, P)),
-            Msg = i2p_i2np:db_lookup_via_tunnel(Key, OurHash, Flag, RecvTid, []),
+            Msg = i2p_i2np:db_lookup_ecies_via_tunnel(
+                Key, ReplyGw, Flag, ReplyTid, [], ReplyKeys
+            ),
             StdBin = std_binary(Msg),
             case i2p_tunnel_srv:pick_lookup_outbound() of
                 {ok, OutTid, _OutEntry} ->

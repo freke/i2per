@@ -238,11 +238,27 @@ handle_cast(_Msg, State) ->
 -spec handle_info(term(), state()) ->
     {noreply, state()} | {stop, normal, state()}.
 handle_info({packet, WireBin}, State) ->
-    case i2p_streaming:decode(WireBin) of
-        {ok, Pkt} ->
-            handle_pkt(Pkt, State);
-        {error, Reason} ->
-            exit({protocol_error, {malformed_packet, Reason}})
+    %% Peer input is untrusted. A packet that does not make sense is a
+    %% warning and a clean close of this one stream, not a crash report.
+    try
+        case i2p_streaming:decode(WireBin) of
+            {ok, Pkt} ->
+                handle_pkt(Pkt, State);
+            {error, DecodeReason} ->
+                throw({malformed_packet, DecodeReason})
+        end
+    catch
+        throw:PeerFault ->
+            warn_peer_fault(PeerFault, State),
+            {stop, {shutdown, {peer_fault, PeerFault}}, State};
+        Class:CatchReason:Stack ->
+            Fault =
+                case {Class, CatchReason} of
+                    {exit, {protocol_error, Cause}} -> Cause;
+                    _ -> {Class, CatchReason}
+                end,
+            warn_peer_fault({Fault, lists:sublist(Stack, 3)}, State),
+            {stop, {shutdown, {peer_fault, Fault}}, State}
     end;
 handle_info(resend_tick, State) ->
     {noreply, resend_tick(State)};
@@ -256,6 +272,15 @@ handle_info({'DOWN', Mon, process, _Owner, _Reason}, #{owner_mon := Mon} = State
     {stop, normal, State};
 handle_info(_Msg, State) ->
     {noreply, State}.
+
+%% warn_peer_fault/2 - one warning per peer fault, with the stream's identity
+%% and the reason. Never crashes the caller; the callers close the stream.
+warn_peer_fault(Reason, State) ->
+    logger:warning("stream peer fault: role=~p remote=~s reason=~p", [
+        maps:get(role, State, undefined),
+        i2p_keys:encode_b64(maps:get(remote_dest_hash, State, <<>>)),
+        Reason
+    ]).
 
 %%%%%%% %%% Inbound packet processing %%%%%%%
 

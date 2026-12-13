@@ -47,6 +47,17 @@
   {:else if !online}
     <p class="offline"><strong>router offline</strong></p>
   {:else}
+    {#if status.network_phase === 'starting'}
+      <p class="building">
+        <strong>joining the I2P network…</strong> no routers known yet. This is normal - it
+        can take a minute; nothing is wrong.
+      </p>
+    {:else if status.network_phase === 'building'}
+      <p class="building">
+        <strong>building tunnels…</strong> the network is not reachable yet. This is normal -
+        give it a few more minutes; nothing is wrong.
+      </p>
+    {/if}
     <p>identity: <code>{status.identity ?? '-'}</code></p>
     {#if peers.connected.length}
       <p>connected peers ({peers.connected.length}):</p>
@@ -112,6 +123,7 @@
         <tr><td>SSU2 RTT (ms)</td><td>{status.ssu2?.rtt_ms ?? 'n/a'}</td></tr>
         <tr><td>SSU2 cwnd (bytes)</td><td>{status.ssu2?.cwnd ?? 'n/a'}</td></tr>
         <tr><td>reachability</td><td>{status.last_reachability ?? 'n/a'}</td></tr>
+        <tr><td>network phase</td><td>{status.network_phase ?? 'n/a'}</td></tr>
       </tbody>
     </table>
   {/if}
@@ -147,6 +159,11 @@
   .error,
   .offline {
     color: var(--error);
+  }
+  .building {
+    border: 1px solid var(--border);
+    padding: 0.5rem;
+    margin-bottom: 1rem;
   }
   .hint {
     color: var(--muted);

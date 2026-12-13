@@ -490,7 +490,7 @@ build_ls(SeedKey, TimestampSec) ->
     Lease = #{
         gateway => rand_hash(),
         tunnel_id => 1,
-        end_date => (now_ms() + 60 * 1000) band 16#FFFFFFFF
+        end_date => (now_ms() div 1000 + 60) * 1000
     },
     {i2p_leaset:build(Identity, TimestampSec, 7, [Lease], Seed), SeedKey}.
 

@@ -211,6 +211,7 @@ ok = i2p_tunnel_srv:stop().
     send_via_outbound/3,
     publish_lease_set/2,
     publish_lease_set/3,
+    dispatch_reply_cloves/1,
     status/0,
     demands/0,
     stop/0,
@@ -662,7 +663,15 @@ send_tunnel_test(TunnelID, Map, #{inbound := Inbound, tunnel_tests := Tests} = S
                         body => <<TestID/binary, NowMs:64/big>>
                     }
                 ),
-            Delivery = {tunnel, maps:get(hash, maps:get(local, State)), InbTunID},
+            %% The delivery names the inbound tunnel's GATEWAY and its
+            %% first-hop receive ID, exactly like a DatabaseLookup reply:
+            %% the remote endpoint hands the payload to that router, which
+            %% injects it, and the tunnel brings it back to us as the
+            %% endpoint. Naming our own hash and endpoint ID addresses a
+            %% tunnel we are not the gateway of.
+            #{router_hashes := [InGw | _], tunnel_ids := [InTid | _]} =
+                maps:get(InbTunID, Inbound),
+            Delivery = {tunnel, InGw, InTid},
             case
                 send_over(injection_for(TunnelID, find_outbound(State, TunnelID)), Delivery, Wire)
             of
@@ -694,6 +703,21 @@ Output: `ok` once the request is queued.
 -spec publish_lease_set(i2p_keys:identity(), i2p_crypto:ed25519_seed()) -> ok.
 publish_lease_set(Dest, Seed) ->
     gen_server:cast(?MODULE, {publish_lease_set, Dest, Seed}).
+
+-doc """
+Dispatch garlic cloves that were opened outside this process.
+
+The ECIES lookup reply is decrypted by `m:i2p_peer` (the pending reply keys
+live in its state), and its cloves are stores and search replies that this
+process's dispatcher already knows how to handle - so they come back here
+rather than growing a second copy of the store-and-wake logic.
+
+Input: `Cloves` - the opened clove set.
+Output: `ok`.
+""".
+-spec dispatch_reply_cloves([i2p_garlic:clove()]) -> ok.
+dispatch_reply_cloves(Cloves) ->
+    gen_server:cast(?MODULE, {dispatch_reply_cloves, Cloves}).
 
 -doc """
 Publish a LeaseSet2 for a SAM destination that requested a specific inbound
@@ -832,6 +856,8 @@ handle_cast({publish_lease_set, Dest, Seed}, State) ->
 handle_cast({publish_lease_set, Dest, Seed, InLen}, State) ->
     DestHash = i2p_keys:hash(Dest),
     {noreply, i2p_tunnel_publish:publish_into(Dest, Seed, DestHash, InLen, State)};
+handle_cast({dispatch_reply_cloves, Cloves}, State) ->
+    {noreply, i2p_tunnel_relay:dispatch_reply_cloves(Cloves, State)};
 handle_cast(stop, #{pending := Pending, pending_in := PendingIn} = State) ->
     maps:foreach(
         fun(_MsgID, #{timer_ref := Ref}) -> erlang:cancel_timer(Ref) end,
@@ -938,7 +964,26 @@ handle_info(pool_tick, State) ->
     erlang:send_after(?POOL_TICK_MS, self(), pool_tick),
     {noreply, i2p_tunnel_publish:do_pool_tick(State)};
 handle_info({i2np, ConnPid, PeerHash, Msg}, State) ->
-    {noreply, i2p_tunnel_relay:handle_routed_i2np(ConnPid, PeerHash, Msg, State)};
+    %% Peer input is untrusted. A message that does not make sense is a
+    %% warning and a drop, never a crash: this process owns every tunnel,
+    %% and a malformed frame from one peer must not take them all down.
+    {noreply,
+        try
+            i2p_tunnel_relay:handle_routed_i2np(ConnPid, PeerHash, Msg, State)
+        catch
+            Class:Reason:Stack ->
+                logger:warning(
+                    "dropped inbound I2NP message that did not make sense: peer=~s type=~p ~p:~p~n~p",
+                    [
+                        i2p_keys:encode_b64(PeerHash),
+                        maps:get(type, Msg, undefined),
+                        Class,
+                        Reason,
+                        lists:sublist(Stack, 3)
+                    ]
+                ),
+                State
+        end};
 handle_info({'DOWN', _Mon, process, Pid, _Reason}, #{demand_mons := Mons} = State) ->
     case maps:is_key(Pid, Mons) of
         true -> {noreply, i2p_tunnel_publish:drop_demand(Pid, State)};

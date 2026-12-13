@@ -555,7 +555,7 @@ ssu2_park_separates_silence_from_a_wrong_answer(_Config) ->
             ok = i2p_peer:lookup(BHash, exploratory),
             await_peer_status(BHash, connected, 1600)
         end),
-        ?assertEqual([{protocol_error, created_decode}], park_reasons(Events)),
+        ?assertEqual([{peer_fault, created_decode}], park_reasons(Events)),
         i2p_peer:stop()
     after
         wrong_answer_stop(Answerer),

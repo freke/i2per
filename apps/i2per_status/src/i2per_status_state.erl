@@ -81,6 +81,7 @@ i2per_status_state:snapshot().
 ]).
 
 -define(REACHABILITY_VERDICTS, [reachable, firewalled, unknown]).
+-define(NETWORK_PHASES, [offline, idle, starting, building, ready]).
 
 -define(PEERTEST_ADDRESS_TYPES, [ipv4, ipv6]).
 
@@ -163,6 +164,14 @@ make a figure look authoritative when it is not.
 -type event_counters() :: #{atom() | tuple() => non_neg_integer()}.
 
 -doc """
+The network-join phase shown to an operator.
+
+`starting` and `building` are waits, not errors: the router is joining I2P and
+has not finished, so nothing is wrong yet.
+""".
+-type network_phase() :: offline | idle | starting | building | ready.
+
+-doc """
 Latest known state of the observed router.
 
 The base keys (`online`, `router_node`, `subscribed`, `events`) are this
@@ -237,6 +246,13 @@ A snapshot is the union of the two sets, and the union is what a reader of
     %% The router's current inbound-reachability verdict, or `undefined` before it
     %% has announced one. `n/a` on the page, not a guess.
     last_reachability => reachable | firewalled | unknown | undefined,
+    %% The network-join phase, derived from the router's own view: `offline`
+    %% when the router is not answering, `idle` when live participation is off,
+    %% `starting` before any RouterInfo is known, `building` while the client
+    %% tunnel pools are not both up, and `ready` after that. `starting` and
+    %% `building` are the "not accessible yet, nothing is wrong" states an
+    %% operator should see as a wait, not an error.
+    network_phase := network_phase(),
     events := event_counters(),
     %% What the client derived from consecutive readings. Absent until the first
     %% successful poll, and `undefined` inside before that. Not part of the
@@ -508,7 +524,7 @@ known_view_keys() ->
 %% not the router answered, which is what makes a snapshot readable while offline.
 -spec own_snapshot_keys() -> [atom()].
 own_snapshot_keys() ->
-    [derived, events, last_reachability, online, router_node, subscribed].
+    [derived, events, last_reachability, network_phase, online, router_node, subscribed].
 %% `underspecs` is off on **both** key-set functions below, and for the same reason
 %% it is off on the core's `m:i2p_status_data:view_keys/0`: the spec is a
 %% **contract** -- the key set this service understands, which is allowed to grow as
@@ -580,9 +596,39 @@ build_snapshot(#{router_node := Node, subscribed := Sub, events := Events} = Sta
         subscribed => Sub,
         events => Events,
         last_reachability => maps:get(last_reachability, State, undefined),
+        network_phase => network_phase(State),
         derived => maps:get(derived, State, undefined)
     },
     case maps:get(view, State) of
         #{} = View when map_size(View) > 0 -> maps:merge(Base, View);
         _ -> Base
     end.
+
+%% The join phase: what an operator needs to tell "still connecting" from
+%% "broken". Read from the router's own view, never guessed: with no view the
+%% answer is `offline`, and with live participation off it is `idle`.
+-spec network_phase(map()) -> network_phase().
+network_phase(#{online := false}) ->
+    offline;
+network_phase(#{view := View}) when is_map(View), map_size(View) > 0 ->
+    Config = maps:get(config, View, #{}),
+    NetDb = maps:get(netdb, View, #{}),
+    Tunnels = maps:get(tunnels, View, #{}),
+    case maps:get(live_network, Config, false) of
+        false ->
+            idle;
+        true ->
+            case maps:get(ri, NetDb, 0) of
+                0 ->
+                    starting;
+                _ ->
+                    Out = maps:get(outbound, Tunnels, 0),
+                    In = maps:get(inbound, Tunnels, 0),
+                    case Out =:= 0 orelse In =:= 0 of
+                        true -> building;
+                        false -> ready
+                    end
+            end
+    end;
+network_phase(_) ->
+    offline.

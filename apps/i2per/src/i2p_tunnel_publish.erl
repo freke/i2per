@@ -68,7 +68,15 @@ State2 = i2p_tunnel_publish:do_pool_tick(State1),
 %% this many seconds before lease end so lookups never see a gap.
 -define(LEASE_END_MARGIN_S, 30).
 -define(LEASE_REFRESH_MARGIN_S, 120).
--define(LS_VALID_DAYS, 1).
+-define(LS_VALID_SECONDS, 600).
+%% LS2 `expires` is a lifetime in SECONDS from `published` (i2pd:
+%% `expiration = (published + expires) * 1000`). It must outlive the lease
+%% end date, which is at most the 10-minute tunnel lifetime away, and it must
+%% stay under i2pd's LEASESET_EXPIRATION_TIME_THRESHOLD (12 minutes): a
+%% LeaseSet2 expiring further in the future is refused outright
+%% ("Expiration time is from future", then "New LeaseSet2 validation
+%% failed"). 600 s sits between the two. It is NOT days - a value of 1 (one
+%% day read as one second) makes every published LeaseSet expire at once.
 
 %%%%%%% %%% Types %%%%%%%
 
@@ -404,7 +412,7 @@ build_and_publish(Dest, Seed, Gw, Tid, UntilSec, #{local := Local}) ->
             M when is_map(M) -> M;
             _ -> #{}
         end,
-    LS = i2p_leaset:build(Dest, NowSec, ?LS_VALID_DAYS, Props, [Lease], Seed),
+    LS = i2p_leaset:build(Dest, NowSec, ?LS_VALID_SECONDS, Props, [Lease], Seed),
     StoreOutcome = store_own_lease(LS, NowSec),
     %% Refused by our own NetDb. `added` and `updated` are the two that mean the
     %% local copy is live; the rest mean it was judged older than, from the future

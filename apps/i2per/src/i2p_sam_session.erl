@@ -200,6 +200,7 @@ terminate(_Reason, #{session_id := Id, dest_hash := DestHash} = State) ->
     i2p_sam_sup:session_unregister(Id),
     i2p_sam_sup:listener_unregister(DestHash),
     i2p_sam_sup:forward_unregister(DestHash),
+    _ = i2p_ratchet_srv:unregister_destination(DestHash),
     close_conn(State),
     close_delegated(State),
     ok;
@@ -539,6 +540,33 @@ handle_command(Line, State) ->
             State
     end.
 
+%% Register this session's destination with the ratchet session manager:
+%% it owns the receive tags and the New Session Reply path. A server that is
+%% not running (unit tests without the app) is not an error.
+-spec register_ratchet(i2p_crypto:hash(), i2p_crypto:x25519_private_key()) -> ok.
+register_ratchet(DestHash, CPriv) ->
+    _ = i2p_ratchet_srv:register_destination(DestHash, #{
+        crypto_priv => CPriv,
+        pid => self(),
+        send_fun => fun ratchet_send/2,
+        leaseset_fun => fun() -> ratchet_leaseset(DestHash) end
+    }),
+    ok.
+
+%% Inject a ratchet body towards a remote destination.
+ratchet_send(RemoteBin, Body) ->
+    case i2p_client:route_to_dest(RemoteBin) of
+        {ok, Route} -> i2p_client:send_wire(Route, Body);
+        error -> ok
+    end.
+
+%% Our signed LeaseSet2, as published to our own NetDb.
+ratchet_leaseset(DestHash) ->
+    case catch i2p_netdb_srv:find_ls(DestHash) of
+        {ok, LS} -> i2p_leaset:to_binary(LS);
+        _ -> undefined
+    end.
+
 -spec handle_dest_generate(non_neg_integer(), state()) -> state().
 handle_dest_generate(SigType, State) when SigType =:= 7 ->
     #{identity := Id, crypto_priv := CPriv, sign_priv := SPriv} =
@@ -568,6 +596,7 @@ handle_session_create(Style, Id, DestBlob64, Lengths, State) ->
             DestHash = i2p_keys:hash(Dest),
             DestB64 = i2p_keys:to_b64(Dest),
             i2p_sam_sup:session_register(Id, self(), DestHash, Style, CPriv),
+            register_ratchet(DestHash, CPriv),
             i2p_tunnel_srv:publish_lease_set(Dest, SPriv, in_len(Lengths)),
             register_lengths(Lengths),
             send_line(State, <<"SESSION STATUS RESULT=OK DESTINATION=", DestB64/binary>>),

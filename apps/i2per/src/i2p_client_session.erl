@@ -67,6 +67,7 @@ init(#{identity := Identity, crypto_priv := CPriv, sign_priv := SPriv} = Args) -
     Lengths = maps:get(tunnel_lengths, Args, #{}),
     Ephemeral = maps:get(ephemeral, Args, false),
     OwnerMon = monitor_owner(maps:get(owner, Args, undefined)),
+    ok = register_ratchet(DestHash, CPriv),
     State = #{
         identity => Identity,
         crypto_priv => CPriv,
@@ -190,7 +191,8 @@ handle_info({stream_data, Wire}, State) when is_binary(Wire) ->
 handle_info(_Msg, State) ->
     {noreply, State}.
 
-terminate(_Reason, State) ->
+terminate(_Reason, #{dest_hash := DestHash} = State) ->
+    _ = i2p_ratchet_srv:unregister_destination(DestHash),
     lists:foreach(
         fun(Conn) -> catch i2p_stream_conn:close(Conn) end,
         maps:keys(maps:get(conns, State, #{}))
@@ -215,6 +217,33 @@ ephemeral_stop(_) ->
     continue.
 
 %% ---- helpers ----
+
+%% Register this session's destination with the ratchet session manager: it
+%% owns the receive tags and the New Session Reply path. A server that is not
+%% running (hermetic unit tests) is not an error.
+-spec register_ratchet(i2p_crypto:hash(), i2p_crypto:x25519_private_key()) -> ok.
+register_ratchet(DestHash, CPriv) ->
+    _ = i2p_ratchet_srv:register_destination(DestHash, #{
+        crypto_priv => CPriv,
+        pid => self(),
+        send_fun => fun ratchet_send/2,
+        leaseset_fun => fun() -> ratchet_leaseset(DestHash) end
+    }),
+    ok.
+
+%% Inject a ratchet body towards a remote destination.
+ratchet_send(RemoteBin, Body) ->
+    case i2p_client:route_to_dest(RemoteBin) of
+        {ok, Route} -> i2p_client:send_wire(Route, Body);
+        error -> ok
+    end.
+
+%% Our signed LeaseSet2, as published to our own NetDb.
+ratchet_leaseset(DestHash) ->
+    case catch i2p_netdb_srv:find_ls(DestHash) of
+        {ok, LS} -> i2p_leaset:to_binary(LS);
+        _ -> undefined
+    end.
 
 monitor_owner(Owner) when is_pid(Owner) ->
     erlang:monitor(process, Owner);
@@ -243,7 +272,11 @@ do_stream_connect(Target, Owner, State) ->
                     ConnOpts = #{
                         role => connect,
                         owner => self(),
-                        send_fn => fun(Wire) -> i2p_client:send_wire(Route, Wire) end,
+                        send_fn => fun(Wire) ->
+                            i2p_client:send_wire(
+                                Route#{local_dest => maps:get(dest_hash, State)}, Wire
+                            )
+                        end,
                         local_seed => maps:get(sign_priv, State),
                         local_dest_bin => maps:get(dest_bin, State),
                         local_dest_hash => maps:get(dest_hash, State),

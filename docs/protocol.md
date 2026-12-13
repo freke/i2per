@@ -750,7 +750,7 @@ delivery instructions and I2NP payload. This is the **end-to-end** encryption
 layer — cloves are not decrypted by intermediate tunnel hops. Tunnels handle
 the hop-by-hop layered encryption at a lower level (see Tunnel Message below).
 
-This implementation uses ECIES-X25519-AEAD-Ribonly (the only garlic type
+This implementation uses ECIES-X25519-AEAD-Ratchet (the only garlic type
 supported by modern I2P routers). The legacy ElGamal/AES garlic format is
 not supported.
 
@@ -885,19 +885,78 @@ sequenceDiagram
     R->>R: Parse TLV blocks, process each clove
 ```
 
-**The client path is one clove.** `i2p_client:wrap_payload/2` builds
-one LOCAL-delivery clove whose I2NP type is `31` (Data), with a random
+**The one-shot path is one clove.** `i2p_client:wrap_payload/2` builds
+one LOCAL-delivery clove whose I2NP type is `20` (Data), with a random
 4-byte message ID, a 60-second expiration, and the raw application or
 streaming packet as its body. It calls `i2p_garlic:wrap_router/2` with the
 Destination's X25519 public key. `i2p_client:send_wire/2` puts the resulting
 Garlic body in a standard-header I2NP type-11 message and injects it through
 the selected outbound tunnel toward the remote LeaseSet.
 
+This one-shot wrap is what router-directed garlic and routes without a
+local destination use. A route that names a local destination goes through
+the ratchet session manager instead (next section).
+
 The receiver calls `i2p_client:unwrap_payload/2`, Noise-N decrypts with the
-Destination private key, and requires exactly one type-`31` clove. The client
+Destination private key, and requires exactly one type-`20` clove. The client
 path does not add LeaseSet, DeliveryStatus, or other cloves. The generic garlic
 codec can carry multiple cloves, but that is not the path used for SAM streams
 or datagrams.
+
+### Destination ratchet (ECIES-X25519-AEAD-Ratchet)
+
+Destination-to-destination garlic does not use the one-shot wrap: an ECIES
+destination (crypto type 4) expects a ratchet session. `m:i2p_ratchet` is the
+Noise handshake, `m:i2p_ratchet_tagset` the tag and symmetric-key chains, and
+`m:i2p_ratchet_srv` the per-destination session manager. `i2p_client:send_wire/2`
+routes through the manager when the route carries `local_dest`, and
+`i2p_tunnel_relay` offers arriving garlic to it before the legacy one-shot path.
+
+**New Session (NS)** - `length(4 BE) ‖ elligator(aepk)(32) ‖ AEAD(apk) ‖ AEAD(payload)`
+
+- Noise IK with protocol name `Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256`.
+- `h = SHA256(hh ‖ bpk)`, `ck = SHA256(name)`; `aepk` is the sender's
+  ephemeral X25519 key, Elligator2-encoded.
+- Static section: `apk` sealed under `MixKey(DH(aesk, bpk))`, zero nonce,
+  AD `h`. Payload section: sealed under `MixKey(DH(ask, bpk))`, zero nonce,
+  AD `h` after the static ciphertext.
+- **MixHash always mixes the raw X25519 public key, never the Elligator
+  representative.** Mixing the representative silently breaks the reply.
+- The payload must contain a DateTime block and should contain the sender's
+  LeaseSet as a garlic-clove block: without it the destination has no return
+  address and cannot route its reply.
+
+**New Session Reply (NSR)** - `tag(8) ‖ elligator(bepk)(32) ‖ AEAD(ZEROLEN) ‖ AEAD(payload)`
+
+- The tag is the first tag of the reply tag set, derived from the NS chain key:
+  `tagsetKey = HKDF(ck, ZEROLEN, "SessionReplyTags", 32)`, then
+  `DH_INITIALIZE(ck, tagsetKey)` and one `NextSessionTagRatchet`.
+- `h` mixes the tag, then `bepk`; `MixKey(DH(besk, aepk))`, then
+  `MixKey(DH(besk, apk))`.
+- The 16-byte reply key section is the AEAD of ZEROLEN. The payload key is
+  `HKDF(k_ba, ZEROLEN, "AttachPayloadKDF", 32)` with
+  `keydata = HKDF(ck, ZEROLEN, "", 64)`.
+- One or more NSRs may answer one NS, each with a fresh `bepk` and the next
+  reply tag. **An NSR is never answered**: after it both sides send Existing
+  Session messages, possibly an empty one as an explicit ACK.
+
+**Existing Session (ES)** - `tag(8) ‖ AEAD(payload)`
+
+- The tag selects the index; the symmetric key for that index seals the
+  payload with nonce `0:32 ‖ index:64/little` and the tag as AD.
+- Tags are single-use. Out-of-order messages open because skipped symmetric
+  keys are retained, but the very first index is consumed as the chain head.
+
+**Payload block types (ratchet, from the spec):** DateTime 0, SessionID 1,
+Termination 4, Options 5, NextKey 7, Ack 8, AckRequest 9, GarlicClove 11,
+Padding 254 - `type(1) ‖ size(2 BE) ‖ data`. The TLV table above describes the
+router garlic payload, whose numbering differs (e.g. NextKey is 4 there).
+
+**HKDF salt is 32 bytes.** i2pd passes 64-byte buffers as salts (tag chain,
+symmetric ratchet); OpenSSL uses only the first 32. Both of our sides sharing
+the mistake is invisible until an i2pd peer disagrees, so the tag and key
+chains are pinned by vectors re-derived from i2pd's algorithm in
+`i2p_ratchet_tagset_tests`.
 
 ### Tunnel Message
 

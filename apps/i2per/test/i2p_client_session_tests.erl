@@ -154,7 +154,7 @@ with_fake_client(Fun) ->
         {attribute, 1, module, i2p_client},
         {attribute, 2, export, [{route_to_dest, 1}, {send_wire, 2}]},
         {function, 3, route_to_dest, 1, [
-            {clause, 3, [{var, 3, '_'}], [], [{tuple, 3, [{atom, 3, ok}, {atom, 3, fake}]}]}
+            {clause, 3, [{var, 3, '_'}], [], [{tuple, 3, [{atom, 3, ok}, {map, 3, []}]}]}
         ]},
         {function, 4, send_wire, 2, [
             {clause, 4, [{var, 4, '_'}, {var, 4, '_'}], [], [{atom, 4, ok}]}

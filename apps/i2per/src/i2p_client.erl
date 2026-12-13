@@ -54,7 +54,8 @@ remote destination's freshest lease and identity fields. Built by
     dest_pub := binary(),
     dest_crypt => 0 | 4,
     dest_bin => binary(),
-    dest_hash => i2p_crypto:hash()
+    dest_hash => i2p_crypto:hash(),
+    local_dest => binary()
 }.
 
 -doc """
@@ -157,7 +158,12 @@ type-11 standard-header message through an outbound tunnel.
 """.
 -spec wrap_payload(i2p_crypto:x25519_public_key(), binary()) -> {ok, <<_:8, _:_*8>>}.
 wrap_payload(DestCryptoPub, Payload) ->
-    Clove = #{
+    #{body := Body} = i2p_garlic:wrap_router([data_clove(Payload)], DestCryptoPub),
+    {ok, Body}.
+
+%% One local-delivery clove carrying `Payload` as an I2NP Data message.
+data_clove(Payload) ->
+    #{
         delivery => local,
         type => ?DATA_TYPE,
         msg_id => crypto:strong_rand_bytes(4),
@@ -165,9 +171,11 @@ wrap_payload(DestCryptoPub, Payload) ->
         %% milliseconds since the epoch, modulo 2^32.
         expiration => (erlang:system_time(millisecond) + ?CLOVE_LIFETIME_S * 1000) band 16#FFFFFFFF,
         data => Payload
-    },
-    #{body := Body} = i2p_garlic:wrap_router([Clove], DestCryptoPub),
-    {ok, Body}.
+    }.
+
+%% The payload blocks of a ratchet payload carrying `Payload`.
+data_blocks(Payload) ->
+    [#{type => garlic_clove, data => i2p_garlic:encode_clove(data_clove(Payload))}].
 
 -doc """
 Wrap raw stream payload for a classic Ed25519 + ElGamal destination.
@@ -267,27 +275,53 @@ streaming packet.
 Output: `ok` or `{error, term()}`.
 """.
 -spec send_wire(route(), binary()) -> ok | {error, term()}.
-send_wire(#{out_tid := OutTid, gw := Gw, tid := Tid, dest_pub := DestPub} = Route, Wire) ->
-    {ok, GarlicBody} =
-        case maps:get(dest_crypt, Route, 4) of
-            0 ->
-                {ok, wrap_elgamal(DestPub, maps:get(dest_hash, Route), Wire)};
-            _ ->
-                wrap_payload(DestPub, Wire)
-        end,
-    StdMsg =
-        i2p_i2np:encode_std(#{
-            type => 11,
-            msg_id => crypto:strong_rand_bytes(4),
-            expiration_ms => erlang:system_time(millisecond) + 60000,
-            body => GarlicBody
-        }),
-    case i2p_tunnel_srv:outbound_injection(OutTid) of
-        {ok, Injection} ->
-            i2p_tunnel_srv:inject(Injection, {tunnel, Gw, Tid}, StdMsg);
-        error ->
-            i2p_counters:add(client_messages_dropped_no_tunnel, 1),
-            {error, dropped_no_tunnel}
+send_wire(#{out_tid := OutTid, gw := Gw, tid := Tid} = Route, Wire) ->
+    case build_wire(Route, Wire) of
+        {ok, GarlicBody} ->
+            StdMsg =
+                i2p_i2np:encode_std(#{
+                    type => 11,
+                    msg_id => crypto:strong_rand_bytes(4),
+                    expiration_ms => erlang:system_time(millisecond) + 60000,
+                    body => GarlicBody
+                }),
+            case i2p_tunnel_srv:outbound_injection(OutTid) of
+                {ok, Injection} ->
+                    i2p_tunnel_srv:inject(Injection, {tunnel, Gw, Tid}, StdMsg);
+                error ->
+                    i2p_counters:add(client_messages_dropped_no_tunnel, 1),
+                    {error, dropped_no_tunnel}
+            end;
+        {error, pending} ->
+            %% The New Session Reply is outstanding and this payload is
+            %% queued in the ratchet server; the stream resends it.
+            ok;
+        {error, _} = Error ->
+            Error
+    end.
+
+%% The garlic body for one wire packet: ElGamal for classic destinations,
+%% the ratchet when the route names our local destination, and the one-shot
+%% Noise-N wrap otherwise.
+build_wire(Route, Wire) ->
+    case maps:get(dest_crypt, Route, 4) of
+        0 ->
+            %% wrap_elgamal/3 already answers {ok, Body}.
+            wrap_elgamal(maps:get(dest_pub, Route), maps:get(dest_hash, Route), Wire);
+        _ ->
+            case maps:find(local_dest, Route) of
+                {ok, LocalDest} ->
+                    case
+                        i2p_ratchet_srv:send(
+                            LocalDest, maps:get(dest_pub, Route), data_blocks(Wire)
+                        )
+                    of
+                        {ok, Body} -> {ok, Body};
+                        {error, Reason} -> {error, Reason}
+                    end;
+                error ->
+                    wrap_payload(maps:get(dest_pub, Route), Wire)
+            end
     end.
 
 -doc """
@@ -384,17 +418,11 @@ lease_route(Identity, DestBin) ->
     case LS of
         {ok, {v2, LeaseSet}} ->
             case pick_lease(LeaseSet) of
-                {ok, {Gw, Tid}} ->
-                    finish_lease_route(
-                        Gw,
-                        Tid,
-                        DestBin,
-                        DestHash,
-                        i2p_keys:public_key(Identity),
-                        i2p_keys:crypt_type(Identity)
-                    );
                 error ->
-                    error
+                    error;
+                {ok, {Gw, Tid}} ->
+                    {DestPub, DestCrypt} = destination_key(LeaseSet, Identity),
+                    finish_lease_route(Gw, Tid, DestBin, DestHash, DestPub, DestCrypt)
             end;
         {ok, {v1, LeaseSet}} ->
             case pick_lease_v1(LeaseSet) of
@@ -427,6 +455,26 @@ finish_lease_route(Gw, Tid, DestBin, DestHash, DestPub, DestCrypt) ->
             }};
         error ->
             error
+    end.
+
+%% destination_key/2 - the key a LeaseSet2 advertises for garlic encryption,
+%% and its crypto type. A destination can publish more than one key section
+%% (i2pd keeps ElGamal and ECIES keys side by side), and the identity's own
+%% crypto type is not the answer: an Ed25519 + ElGamal identity may publish an
+%% ECIES-X25519 key, and sending it ElGamal garlic means it can never decrypt
+%% (observed in the bed as supports_elgamal=0 on the i2pd destination).
+-spec destination_key(i2p_leaset:lease_set(), i2p_keys:identity()) ->
+    {binary(), 0 | 4}.
+destination_key(LeaseSet, Identity) ->
+    Keys = i2p_leaset:keys(LeaseSet),
+    case [K || #{enc_type := 4, key := K} <- Keys] of
+        [X25519 | _] ->
+            {X25519, 4};
+        [] ->
+            case [K || #{enc_type := 0, key := K} <- Keys] of
+                [ElGamal | _] -> {ElGamal, 0};
+                [] -> {i2p_keys:public_key(Identity), i2p_keys:crypt_type(Identity)}
+            end
     end.
 
 %% resolve_send_target/1 — a datagram target as a base64 destination, a

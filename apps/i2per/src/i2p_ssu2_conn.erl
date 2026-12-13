@@ -764,8 +764,15 @@ handle_info({ssu2_packet, Packet}, State) ->
     try
         {noreply, on_packet(Packet, State)}
     catch
-        exit:{protocol_error, _} = Exit ->
-            {stop, Exit, State}
+        exit:{protocol_error, Reason} ->
+            %% A peer fault is a warning and a clean close, not a crash report.
+            logger:warning("SSU2 peer fault, closing session: ~p", [Reason]),
+            {stop, {shutdown, {peer_fault, Reason}}, State};
+        Class:Reason:Stack ->
+            logger:warning("SSU2 unexpected fault on peer input: ~p:~p~n~p", [
+                Class, Reason, lists:sublist(Stack, 3)
+            ]),
+            {stop, {shutdown, {peer_fault, {Class, Reason}}}, State}
     end;
 handle_info(retransmit, State = #{phase := established}) ->
     %% Stale handshake timer after establishment: ignore.

@@ -226,13 +226,13 @@ ls_store_from_future_rejected_test() ->
 ls_store_expired_rejected_test() ->
     Now = now_sec(),
     Store0 = i2p_netdb:new(),
-    %% published a full lifetime (7 days) + the 12-minute threshold + 1 s ago
-    {LS, _} = fixture_ls(Now - (7 * 86400 + 12 * 60 + 1)),
+    %% published a full lifetime (600 s) + the 12-minute threshold + 1 s ago
+    {LS, _} = fixture_ls(Now - (600 + 12 * 60 + 1)),
     {Store1, expired} = i2p_netdb:store_ls(Store0, LS, Now),
     ?assertEqual(0, i2p_netdb:ls_count(Store1)),
     ?assertEqual(error, i2p_netdb:find_ls(Store1, i2p_leaset:hash(LS))),
     %% exactly at the lifetime + threshold edge the store still accepts
-    {Edge, _} = fixture_ls(Now - (7 * 86400 + 12 * 60)),
+    {Edge, _} = fixture_ls(Now - (600 + 12 * 60)),
     {Store2, added} = i2p_netdb:store_ls(Store1, Edge, Now),
     ?assertEqual(1, i2p_netdb:ls_count(Store2)).
 
@@ -718,9 +718,10 @@ build_ls(SeedKey, TimestampSec) ->
     Lease = #{
         gateway => rand_hash(),
         tunnel_id => 1,
-        end_date => (now_ms() + 60 * 1000) band 16#FFFFFFFF
+        end_date => (now_ms() div 1000 + 60) * 1000
     },
-    {i2p_leaset:build(Identity, TimestampSec, 7, [Lease], Seed), SeedKey}.
+    %% expires is a lifetime in seconds, not days
+    {i2p_leaset:build(Identity, TimestampSec, 600, [Lease], Seed), SeedKey}.
 
 %% Re-sign a fixture LeaseSet with a new publish time (same destination hash).
 rebuild_ls(LS, SeedKey, TimestampSec) ->

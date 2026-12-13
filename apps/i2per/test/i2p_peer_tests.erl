@@ -689,3 +689,54 @@ connected_peers_reports_live_sessions_test() ->
     {reply, Hashes, _State} = i2p_peer:handle_call(connected_peers, {self(), make_ref()}, State),
     %% Both directions count; a peer in backoff does not.
     ?assertEqual([Out, In], Hashes).
+
+%% An ECIES lookup reply that comes back through our inbound tunnel is
+%% encrypted to a session key we generated, not to the router key. The peer
+%% manager holds the pending key, opens it, and hands the cloves back to the
+%% tunnel manager's dispatcher.
+tunnel_lookup_reply_unwraps_pending_ecies_reply_test() ->
+    Key = crypto:strong_rand_bytes(32),
+    Tag = crypto:strong_rand_bytes(8),
+    State0 = #{pending_ecies_replies => #{}},
+    {noreply, State1} = i2p_peer:handle_cast(
+        {register_lookup_reply, #{reply_key => Key, reply_tag => Tag}}, State0
+    ),
+    ?assert(maps:is_key(Tag, maps:get(pending_ecies_replies, State1))),
+    Clove = #{
+        delivery => local,
+        type => 3,
+        msg_id => crypto:strong_rand_bytes(4),
+        expiration => 0,
+        data => <<"reply">>
+    },
+    Garlic = i2p_garlic:wrap_existing_session([Clove], Key, Tag),
+    register(i2p_tunnel_srv, self()),
+    try
+        {noreply, State2} = i2p_peer:handle_cast(
+            {lookup_reply_garlic, maps:get(body, Garlic)}, State1
+        ),
+        %% The tag is spent, and the cloves were handed to the dispatcher.
+        ?assertEqual(false, maps:is_key(Tag, maps:get(pending_ecies_replies, State2))),
+        receive
+            {'$gen_cast', {dispatch_reply_cloves, [Got]}} ->
+                ?assertEqual(<<"reply">>, maps:get(data, Got))
+        after 0 ->
+            erlang:error(no_dispatch)
+        end
+    after
+        unregister(i2p_tunnel_srv)
+    end.
+
+%% A garlic whose tag we never registered is left alone: it is not ours.
+tunnel_lookup_reply_unknown_tag_ignored_test() ->
+    Key = crypto:strong_rand_bytes(32),
+    Tag = crypto:strong_rand_bytes(8),
+    State0 = #{pending_ecies_replies => #{}},
+    Clove = #{
+        delivery => local, type => 3, msg_id => <<1, 2, 3, 4>>, expiration => 0, data => <<"x">>
+    },
+    Garlic = i2p_garlic:wrap_existing_session([Clove], Key, Tag),
+    ?assertMatch(
+        {noreply, _},
+        i2p_peer:handle_cast({lookup_reply_garlic, maps:get(body, Garlic)}, State0)
+    ).
