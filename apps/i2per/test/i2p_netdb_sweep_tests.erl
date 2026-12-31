@@ -281,8 +281,8 @@ sweep_removes_expired_lease_sets_alongside_routers_test() ->
     LS = lease_set(NowSec),
     {Store1, added} = i2p_netdb:store_ls(Store0, LS, NowSec),
     ?assertEqual(1, i2p_netdb:ls_count(Store1)),
-    %% Far enough ahead that the LeaseSet's 7-day lifetime is spent.
-    FarFuture = NowSec + 8 * 86400,
+    %% Far enough ahead that the LeaseSet's 600-second lifetime is spent.
+    FarFuture = NowSec + 3600,
     {Store2, {RRemoved, LSRemoved}} = i2p_netdb:remove_expired(Store1, NowMs, FarFuture),
     ?assertEqual({0, 1}, {RRemoved, LSRemoved}),
     ?assertEqual(0, i2p_netdb:ls_count(Store2)),
@@ -400,9 +400,9 @@ lease_set(TimestampSec) ->
     Lease = #{
         gateway => crypto:strong_rand_bytes(32),
         tunnel_id => 1,
-        end_date => (erlang:system_time(millisecond) + 60 * 1000) band 16#FFFFFFFF
+        end_date => (erlang:system_time(second) + 60) * 1000
     },
-    i2p_leaset:build(Identity, TimestampSec, 7, [Lease], Seed).
+    i2p_leaset:build(Identity, TimestampSec, 600, [Lease], Seed).
 
 host(N) ->
     list_to_binary("192.0.2." ++ integer_to_list(N rem 251 + 1)).

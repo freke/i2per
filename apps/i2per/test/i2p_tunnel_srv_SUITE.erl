@@ -31,6 +31,7 @@
     tg_gateway_injection/1,
     garlic_db_store_router_dispatch/1,
     garlic_db_store_lease_dispatch/1,
+    garlic_db_store_ls7_not_rebroadcast/1,
     garlic_unknown_clove_ignored/1,
     sup_wiring/1,
     fresh_status/1,
@@ -96,6 +97,7 @@ all() ->
         tg_gateway_injection,
         garlic_db_store_router_dispatch,
         garlic_db_store_lease_dispatch,
+        garlic_db_store_ls7_not_rebroadcast,
         garlic_unknown_clove_ignored,
         sup_wiring,
         fresh_status,
@@ -164,6 +166,7 @@ stb_transit_accept_and_forward(_Config) ->
         AllRouters
     ),
     ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    register_mock_peer(self()),
     {Pid, _Local} = start_tunnel_srv(OurRouter),
     try
         CreatorHash = crypto:strong_rand_bytes(32),
@@ -195,7 +198,20 @@ stb_transit_accept_and_forward(_Config) ->
             i2p_ecies:encrypt_build_records(HopDescs, Plaintexts, ObepPos),
         Stb = i2p_i2np:short_tunnel_build(EncRecords),
         MsgID = crypto:strong_rand_bytes(4),
-        i2p_tunnel_srv ! {i2np, self(), CreatorHash, Stb#{msg_id := MsgID}},
+        %% Delivered as a LOCAL garlic clove, the production shape: the clove
+        %% dispatcher rebuilds the STB as #{type, body, msg_id} and drops the
+        %% expiration, which is exactly the map forward_stb must repair before
+        %% `i2p_i2np:encode/1` sees it (MAADPQF). A direct {i2np, ...}
+        %% injection cannot regress here because the builder sets expiration.
+        Clove = #{
+            delivery => local,
+            type => 25,
+            msg_id => MsgID,
+            expiration => erlang:system_time(second) + 60,
+            data => maps:get(body, Stb)
+        },
+        GarlicMsg = i2p_garlic:wrap_router([Clove], maps:get(static_pub, OurRouter)),
+        i2p_tunnel_srv ! {i2np, self(), CreatorHash, GarlicMsg},
 
         ok = await_transit(300),
         [#{info := Info}] = maps:values(transit_status()),
@@ -204,8 +220,24 @@ stb_transit_accept_and_forward(_Config) ->
         ?assertEqual(301, maps:get(next_tunnel_id, Info)),
         ?assertEqual(hd(HopHashes), maps:get(next_hash, Info)),
         ?assertEqual(0, maps:get(layer_enc_type, Info)),
+
+        %% The forwarded STB must carry an expiration. The STB built here has
+        %% none (`pack_records/2` sets only type, msg_id and body), exactly
+        %% like a locally built one, and `i2p_i2np:encode/1` requires the
+        %% field -- the regression was a transit function_clause (MAADPQF).
+        {peer_sent, {send_when_ready, FwdHash, FwdMsg}} = await_forwarded_stb(),
+        ?assertEqual(hd(HopHashes), FwdHash),
+        %% The forward is resent under our own outbound message ID for that hop,
+        %% not the creator's, so it can be tracked as our send.
+        ?assertEqual(maps:get(send_msg_id, Info), maps:get(msg_id, FwdMsg)),
+        ?assertEqual(25, maps:get(type, FwdMsg)),
+        Exp = maps:get(expiration, FwdMsg),
+        ?assert(is_integer(Exp) andalso Exp > erlang:system_time(second)),
+        %% And the forward is actually encodable, which is what crashed.
+        ?assertMatch(<<25:8, _/binary>>, i2p_i2np:encode(FwdMsg)),
         ?assert(is_process_alive(whereis(i2p_tunnel_srv)))
     after
+        unregister_peer(),
         stop_tunnel_srv(Pid)
     end.
 
@@ -900,6 +932,20 @@ receive_frames(N, Acc) ->
         ),
     receive_frames(N, [Body | Acc]).
 
+%% The STB forward captured by the mock peer. `send_when_ready/2` is a cast,
+%% so the mock relays it as `{peer_sent, Cast}`; unrelated mailbox messages are
+%% drained until the forward arrives or the deadline passes.
+await_forwarded_stb() ->
+    i2p_ct_helpers:wait_msg(
+        fun(Msg) ->
+            case Msg of
+                {peer_sent, {send_when_ready, _, #{type := 25}}} -> {true, Msg};
+                _ -> false
+            end
+        end,
+        5000
+    ).
+
 %% assert_quiet/1 — assert that no frame wire arrives within Window ms. Uses a
 %% deadline (not a fixed sleep): any `{peer_sent, ...}` before the deadline
 %% fails the case; a stale deadline just drains the mailbox.
@@ -1245,6 +1291,55 @@ garlic_db_store_lease_dispatch(_Config) ->
         stop_tunnel_srv(Pid)
     end.
 
+%% A MetaLeaseSet (type 7) asking to be flooded is stored but never
+%% re-broadcast: its dispatch branch has no replication call. The
+%% EncryptedLeaseSet (type 5) half is the control -- same nonzero reply token,
+%% same floodfill role -- and asserts the replication the type-7 case must not
+%% produce.
+garlic_db_store_ls7_not_rebroadcast(_Config) ->
+    Router = make_router(),
+    Floodfills = [make_floodfill() || _ <- lists:seq(1, 3)],
+    lists:foreach(fun(R) -> store_netdb(maps:get(ri, R)) end, Floodfills),
+    FloodfillHashes = [maps:get(hash, R) || R <- Floodfills],
+    ok = application:set_env(?APP, transit_max_tunnels, 1000),
+    ok = application:set_env(?APP, floodfill, true),
+    {Pid, _Local} = start_tunnel_srv(Router),
+    TestPid = self(),
+    try
+        MockPeer = spawn(fun() -> mock_peer_loop(TestPid) end),
+        true = register(i2p_peer, MockPeer),
+
+        Key5 = crypto:strong_rand_bytes(32),
+        Bin5 = crypto:strong_rand_bytes(64),
+        garlic_to_tunnel(self(), Router, [db_store_clove(5, Key5, 16#01020304, Bin5)]),
+        _ = i2p_tunnel_srv:status(),
+        ?assertEqual({ok, Bin5}, i2p_netdb_srv:find_ls_5(Key5)),
+
+        %% The control: a type-5 store with the same token is replicated.
+        Replicated = collect_replications([]),
+        ?assert(length(Replicated) > 0),
+        lists:foreach(
+            fun({Target, Msg}) ->
+                ?assert(lists:member(Target, FloodfillHashes)),
+                {ok, #{store_type := 5}} = i2p_i2np:decode_db_store(maps:get(body, Msg))
+            end,
+            Replicated
+        ),
+
+        Key7 = crypto:strong_rand_bytes(32),
+        Bin7 = crypto:strong_rand_bytes(64),
+        garlic_to_tunnel(self(), Router, [db_store_clove(7, Key7, 16#01020304, Bin7)]),
+        _ = i2p_tunnel_srv:status(),
+        ?assertEqual({ok, Bin7}, i2p_netdb_srv:find_ls_7(Key7)),
+        %% Same token, same floodfill role, and no replication for type 7.
+        assert_quiet(300),
+        ?assert(is_process_alive(whereis(i2p_tunnel_srv)))
+    after
+        application:unset_env(?APP, floodfill),
+        unregister_peer(),
+        stop_tunnel_srv(Pid)
+    end.
+
 %% An unknown-type clove is ignored: the server keeps serving and no tunnel
 %% state appears.
 garlic_unknown_clove_ignored(_Config) ->
@@ -1453,6 +1548,31 @@ db_router_store_clove() ->
         expiration => erlang:system_time(second) + 300,
         data => StoreBody
     }}.
+
+%% db_store_clove/4 — a local-delivery garlic clove carrying a DatabaseStore
+%% of Type with a nonzero reply token and a reply tunnel, so a floodfill would
+%% replicate it. Data is the raw stored payload.
+db_store_clove(Type, Key, ReplyToken, Data) ->
+    StoreBody =
+        <<Key/binary, Type:8, ReplyToken:32/big, 1:32/big, (crypto:strong_rand_bytes(32))/binary,
+            Data/binary>>,
+    #{
+        delivery => local,
+        type => 1,
+        msg_id => crypto:strong_rand_bytes(4),
+        expiration => erlang:system_time(second) + 300,
+        data => StoreBody
+    }.
+
+%% collect_replications/1 — every `send_when_ready` cast the mock peer relayed
+%% before a quiet window, as `{TargetHash, I2NPMessage}`.
+collect_replications(Acc) ->
+    receive
+        {peer_sent, {send_when_ready, Target, Msg}} ->
+            collect_replications([{Target, Msg} | Acc])
+    after 300 ->
+        lists:reverse(Acc)
+    end.
 
 %% garlic_to_tunnel/3 — deliver a direct-delivery garlic (Noise N, wrapped to
 %% the router's static key) to the tunnel server as if from PeerHash.

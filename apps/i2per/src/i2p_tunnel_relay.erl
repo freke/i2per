@@ -52,6 +52,7 @@ ok = i2p_tunnel_relay:send_tunnel_data(FirstHopHash, Frame).
 -export([
     handle_routed_i2np/4,
     send_tunnel_data/2,
+    dispatch_reply_cloves/2,
     reassemble/2
 ]).
 
@@ -343,7 +344,7 @@ deliver_otbrm(Msg, HopInfo, Records1, State) ->
                 i2p_i2np:encode_std(#{
                     type => 11,
                     msg_id => maps:get(msg_id, GarlicMsg),
-                    expiration_ms => 60000,
+                    expiration_ms => erlang:system_time(millisecond) + 60_000,
                     body => maps:get(body, GarlicMsg)
                 }),
             TGMsg = i2p_i2np:tunnel_gateway(ReplyTunID, StdMsg),
@@ -672,9 +673,63 @@ dispatch_inbound_garlic(GarlicBody, State) ->
         {ok, Cloves, State1} ->
             dispatch_garlic_cloves(self(), OurHash, Cloves, State1);
         error ->
+            %% Not router-directed. It may be an ECIES lookup reply - a
+            %% garlic encrypted to a session key the peer manager holds -
+            %% so offer it there before the SAM destinations, which cannot
+            %% open it either.
+            i2p_peer:deliver_lookup_reply(GarlicBody),
             try_stream_delivery(GarlicBody),
             State
     end.
+
+-doc """
+Dispatch cloves opened outside this process (an ECIES lookup reply).
+
+Input: `Cloves` - the opened clove set; `State` - the manager state.
+Output: the state after each clove is handled, with the local router hash as
+the peer for replication purposes: the reply came from the network on our
+behalf, not from one named peer.
+
+**The cloves carry whole I2NP messages.** `m:i2p_garlic:decode_clove/1` reads
+the leading 9 bytes as a short header (type, message id, expiration), so for
+a standard-header message its `data` field starts at the size field. Putting
+those 9 bytes back yields the original message, which is then decoded to the
+type and body the dispatcher expects. Without this the reply unwraps and is
+silently dropped: the store branch never matches, so no lookup is woken.
+""".
+-spec dispatch_reply_cloves([i2p_garlic:clove()], i2p_tunnel_srv:tunnel_srv_state()) ->
+    i2p_tunnel_srv:tunnel_srv_state().
+dispatch_reply_cloves(Cloves, State) ->
+    OurHash = maps:get(hash, maps:get(local, State)),
+    Normalized = [N || C <- Cloves, (N = normalize_reply_clove(C)) =/= skip],
+    dispatch_garlic_cloves(self(), OurHash, Normalized, State).
+
+%% normalize_reply_clove/1 - a clove as the short-header parse saw it, turned
+%% back into the clove shape the dispatcher reads: the decoded I2NP type and
+%% body, or `skip` when the bytes are not a message we can read.
+-spec normalize_reply_clove(i2p_garlic:clove()) -> i2p_garlic:clove() | skip.
+normalize_reply_clove(#{type := T, msg_id := MsgId, expiration := Exp, data := Data}) ->
+    Whole = <<T:8, MsgId/binary, Exp:32/big, Data/binary>>,
+    case i2p_i2np:decode_std(Whole) of
+        {ok, #{type := Type, body := Body}} ->
+            reply_clove(Type, Body);
+        error ->
+            case i2p_i2np:decode(Whole) of
+                {ok, #{type := Type, body := Body}} -> reply_clove(Type, Body);
+                error -> skip
+            end
+    end;
+normalize_reply_clove(_) ->
+    skip.
+
+reply_clove(Type, Body) ->
+    #{
+        delivery => local,
+        type => Type,
+        msg_id => i2p_i2np:fresh_msg_id(),
+        expiration => erlang:system_time(second),
+        data => Body
+    }.
 
 %% notify_lookup/3 — hand a store outcome to the pending remote lookups
 %% (m:i2p_lookup_srv). The orchestrator is an optional subscriber: standalone tunnel
@@ -761,11 +816,38 @@ maybe_notify(Msg) ->
 %% destination count is already bounded by the session/server-tunnel caps.
 -spec try_stream_delivery(binary()) -> ok.
 try_stream_delivery(GarlicBody) ->
-    Candidates =
-        i2p_sam_sup:client_sessions() ++
-            i2p_addressbook_subs:client_destinations() ++
-            i2p_server_tunnel:client_destinations(),
-    try_stream_delivery_loop(Candidates, GarlicBody).
+    case ratchet_delivery(GarlicBody) of
+        ok ->
+            ok;
+        {late, Info} ->
+            %% Its tag was already consumed: a replay or a message the
+            %% session moved past. Labelled, not silently dropped.
+            i2p_log:debug(garlic_late, Info),
+            ok;
+        _ ->
+            Candidates =
+                i2p_sam_sup:client_sessions() ++
+                    i2p_addressbook_subs:client_destinations() ++
+                    i2p_server_tunnel:client_destinations(),
+            case try_stream_delivery_loop(Candidates, GarlicBody) of
+                ok ->
+                    ok;
+                error ->
+                    %% Neither the ratchet nor the one-shot wrap could open
+                    %% it: keep the label for whoever is reading the logs.
+                    i2p_log:debug(garlic_unexpected, #{body_bytes => byte_size(GarlicBody)}),
+                    ok
+            end
+    end.
+
+%% Offer the garlic to the ratchet session manager first: it knows the
+%% ECIES-X25519-AEAD-Ratchet sessions of the registered destinations by
+%% their session tags, and handles new-session messages and replies.
+ratchet_delivery(GarlicBody) ->
+    case whereis(i2p_ratchet_srv) of
+        undefined -> error;
+        _Pid -> i2p_ratchet_srv:receive_message(GarlicBody)
+    end.
 
 %% try_stream_delivery_loop/2 — try candidates in order; stop at the first
 %% one whose key opens the garlic. Returns ok.
@@ -773,7 +855,7 @@ try_stream_delivery(GarlicBody) ->
     [{binary(), pid(), i2p_crypto:x25519_private_key()}], binary()
 ) -> ok.
 try_stream_delivery_loop([], _GarlicBody) ->
-    ok;
+    error;
 try_stream_delivery_loop([{_DestHash, Pid, CryptoPriv} | Rest], GarlicBody) ->
     case i2p_client:unwrap_payload(CryptoPriv, GarlicBody) of
         {ok, Payload} ->
@@ -1020,7 +1102,11 @@ dispatch_one_clove(_ConnPid, PeerHash, #{type := T, data := Data}, State) when
             _ = store_ls5(Key, LsBin),
             case i2p_floodfill:flood_requested(ReplyToken) of
                 true ->
-                    replicate_clove_store(5, Key, LsBin, PeerHash, State);
+                    %% Replication returns `ok`; the clove dispatcher is a state
+                    %% transformer, so the state must be handed back, not the
+                    %% replication outcome.
+                    replicate_clove_store(5, Key, LsBin, PeerHash, State),
+                    State;
                 false ->
                     State
             end;

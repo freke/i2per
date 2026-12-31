@@ -26,6 +26,8 @@
     auto_select_dial_failure_rejects_alice/1,
     auto_select_excludes_alice_herself/1,
     auto_select_sends_alice_ri_before_msg2/1,
+    alice_rate_limit_rejects_then_accepts/1,
+    charlie_selection_draws_every_candidate/1,
     auto_selected_charlie_publishes_external_address/1,
     pinned_host_wins_over_msg7_observation/1,
     msg4_timeout_rearms_then_expires/1,
@@ -77,6 +79,8 @@ all() ->
         auto_select_dial_failure_rejects_alice,
         auto_select_excludes_alice_herself,
         auto_select_sends_alice_ri_before_msg2,
+        alice_rate_limit_rejects_then_accepts,
+        charlie_selection_draws_every_candidate,
         auto_selected_charlie_publishes_external_address,
         pinned_host_wins_over_msg7_observation,
         msg4_timeout_rearms_then_expires,
@@ -673,6 +677,8 @@ auto_select_dial_failure_rejects_alice(_Config) ->
             ok = i2p_ssu2_conn:initiate_peertest(AlicePid, BobHash, AlicePort, Ip),
 
             ok = wait_no_charlie_reject(AlicePid, Ip),
+            %% The failed selection leaves no buffered message 1 behind.
+            #{pending_msg1 := undefined} = sys:get_state(Coord),
             true = is_process_alive(Coord),
             Counters = i2p_counters:snapshot(),
             1 = maps:get(charlie_selections_rejected, Counters, 0)
@@ -721,6 +727,8 @@ auto_select_excludes_alice_herself(_Config) ->
         ok = i2p_ssu2_conn:initiate_peertest(AlicePid, BobHash, AlicePort, Ip),
 
         ok = wait_no_charlie_reject(AlicePid, Ip),
+        %% The exhausted selection leaves no buffered message 1 behind.
+        #{pending_msg1 := undefined} = sys:get_state(Coord),
         true = is_process_alive(Coord),
         Counters = i2p_counters:snapshot(),
         1 = maps:get(charlie_selections_attempted, Counters, 0),
@@ -846,6 +854,193 @@ block_signal({peertest, 2, _Code, _Flags, _Hash, _Ver, _Nonce, _Ts, _Port, _Ip, 
 block_signal(_, _) ->
     none.
 
+%% The per-Alice rate limit: a second Charlie request from the same Alice
+%% inside the window is answered with the deterministic code-2 reject and
+%% dials nothing; once the window elapses the next request dials again.
+%%
+%% The window is shortened through the app env seam (`alice_rate_limit_ms`),
+%% never slept through at 60 s, and the settle window is shortened so Alice's
+%% pending test clears promptly after the first accepted message 4. Removing
+%% the rate-limit check makes the second request dial Charlie and relay
+%% message 2 instead of rejecting, so the reject wait fails.
+alice_rate_limit_rejects_then_accepts(_Config) ->
+    %% 5 s, not 60: long enough that the first dial, Alice's settle and the
+    %% Charlie teardown all fit inside it on a loaded machine, short enough
+    %% that the case still waits the window out for real instead of faking
+    %% expiry by lowering the limit a second time.
+    ok = application:set_env(?APP, alice_rate_limit_ms, 5000),
+    ok = application:set_env(?APP, peertest_settle_ms, 100),
+    try
+        {BobLocal, _BobRIBlock} = bob_local(),
+        {ok, Coord} = i2p_peertest_coord:start_link(BobLocal),
+        try
+            {_CharlieListener, _CPort, CharlieLocal} = listen_full_local(<<"127.0.0.1">>),
+            {ok, _} = i2p_netdb_srv:store_binary(
+                i2p_router_info:to_binary(maps:get(ri, CharlieLocal)),
+                erlang:system_time(millisecond)
+            ),
+            BobPort = i2p_peertest_coord:port(Coord),
+
+            {AliceListener, _APort, AliceLocal} = listen_full_local(<<"127.0.0.1">>),
+            AliceRIBlock = maps:get(ri_binary, AliceLocal),
+            AlicePort = i2p_ssu2_listener:port(AliceListener),
+            RemoteOpts =
+                #{
+                    host => <<"127.0.0.1">>,
+                    port => BobPort,
+                    static_key => maps:get(static_pub, BobLocal),
+                    intro_key => maps:get(intro_key, BobLocal)
+                },
+            {ok, AlicePid, _} =
+                i2p_ssu2_conn:connect(AliceLocal, RemoteOpts, AliceRIBlock, AliceListener, alice),
+            unlink(AlicePid),
+
+            BobHash = maps:get(hash, BobLocal),
+            Ip = <<127, 0, 0, 1>>,
+            ok = i2p_ssu2_conn:send_router_info(AlicePid, 0, AliceRIBlock),
+
+            %% First request: the coordinator dials Charlie and relays, so a
+            %% rate-limit timestamp is recorded for Alice.
+            ok = i2p_ssu2_conn:initiate_peertest(AlicePid, BobHash, AlicePort, Ip),
+            CharlieSide = wait_first_cycle(AlicePid),
+            ok = wait_pending_cleared(AlicePid),
+
+            %% End the cycle the way the network does: Charlie terminates the
+            %% session and the coordinator clears its slot on ssu2_closed.
+            i2p_ssu2_conn:terminate_session(CharlieSide, 0),
+            ok =
+                i2p_ct_helpers:await(
+                    fun() -> i2p_peertest_coord:charlie_sess(Coord) =:= undefined end,
+                    ?DATA_WINDOW
+                ),
+
+            Before = i2p_counters:snapshot(),
+            %% Second request inside the window: rejected, and no dial.
+            ok = i2p_ssu2_conn:initiate_peertest(AlicePid, BobHash, AlicePort, Ip),
+            ok = wait_msg4(AlicePid, 2, Ip),
+            #{pending_msg1 := undefined} = sys:get_state(Coord),
+            After = i2p_counters:snapshot(),
+            1 = counter_delta(charlie_selections_attempted, Before, After),
+            1 = counter_delta(charlie_selections_rejected, Before, After),
+            0 = counter_delta(charlie_dials_attempted, Before, After),
+
+            %% Past the window: accepted again, with a fresh dial.
+            timer:sleep(5100),
+            ok = i2p_ssu2_conn:initiate_peertest(AlicePid, BobHash, AlicePort, Ip),
+            ok = wait_msg4(AlicePid, 0, Ip),
+            After2 = i2p_counters:snapshot(),
+            1 = counter_delta(charlie_dials_attempted, After, After2),
+            1 = counter_delta(charlie_selections_succeeded, After, After2)
+        after
+            catch i2p_peertest_coord:stop(Coord)
+        end
+    after
+        ok = application:unset_env(?APP, alice_rate_limit_ms),
+        ok = application:unset_env(?APP, peertest_settle_ms)
+    end.
+
+%% Wait for Alice's first accepted message 4 while remembering the Charlie-side
+%% session the coordinator dialed. A plain `wait_msg` would drain that session's
+%% `ssu2_ready` on the way, and the test needs the pid to terminate the session
+%% and end the cycle. Both signals may arrive in either order, so each is
+%% accumulated independently.
+wait_first_cycle(AlicePid) ->
+    wait_first_cycle(
+        AlicePid, undefined, false, erlang:monotonic_time(millisecond) + ?DATA_WINDOW
+    ).
+
+wait_first_cycle(_AlicePid, CharlieSide, true, _Deadline) when is_pid(CharlieSide) ->
+    CharlieSide;
+wait_first_cycle(AlicePid, CharlieSide, Seen4, Deadline) ->
+    case erlang:monotonic_time(millisecond) >= Deadline of
+        true ->
+            erlang:error({first_cycle_incomplete, #{charlie_side => CharlieSide, seen4 => Seen4}});
+        false ->
+            receive
+                {ssu2_ready, P, _Info, _RI} when P =/= AlicePid ->
+                    wait_first_cycle(AlicePid, P, Seen4, Deadline);
+                {ssu2_data, AlicePid, Blocks} ->
+                    wait_first_cycle(
+                        AlicePid, CharlieSide, Seen4 orelse has_msg4_accept(Blocks), Deadline
+                    );
+                _ ->
+                    wait_first_cycle(AlicePid, CharlieSide, Seen4, Deadline)
+            after erlang:max(0, Deadline - erlang:monotonic_time(millisecond)) ->
+                erlang:error(
+                    {first_cycle_incomplete, #{charlie_side => CharlieSide, seen4 => Seen4}}
+                )
+            end
+    end.
+
+has_msg4_accept(Blocks) ->
+    case lists:keyfind(peertest, 1, Blocks) of
+        {peertest, 4, 0, 0, _, 2, _, _, _, _, _} -> true;
+        _ -> false
+    end.
+
+wait_pending_cleared(AlicePid) ->
+    i2p_ct_helpers:await(
+        fun() ->
+            maps:get(pending_test, sys:get_state(AlicePid), undefined) =:= undefined
+        end,
+        ?DATA_WINDOW
+    ).
+
+wait_msg4(AlicePid, Code, Ip) ->
+    i2p_ct_helpers:wait_msg(
+        fun
+            ({ssu2_data, P, Blocks}) when P =:= AlicePid ->
+                case lists:keyfind(peertest, 1, Blocks) of
+                    false ->
+                        false;
+                    {peertest, 4, Code, 0, _, 2, _Nonce, _Ts, _Port, Ip, _Sig} ->
+                        {true, ok};
+                    Other ->
+                        erlang:error({unexpected_peertest_reply, Other})
+                end;
+            (_) ->
+                false
+        end,
+        ?DATA_WINDOW
+    ).
+
+%% Selection is a uniform draw over qualifying candidates. Two controlled
+%% RouterInfos are the only NetDb entries, and 50 draws from one process's rand
+%% state make a stuck draw (always the first, always the last) essentially
+%% certain to show: a uniform draw misses a candidate with probability 2^-50,
+%% while a 90/10 bias still fails 99.5% of the time. The exact distribution
+%% cannot be proven by a test; that every candidate is reachable can, and it is
+%% what a constant draw loses.
+charlie_selection_draws_every_candidate(_Config) ->
+    {C1, _} = charlie_local(),
+    {C2, _} = charlie_local(),
+    lists:foreach(
+        fun(Local) ->
+            {ok, _} = i2p_netdb_srv:store_binary(
+                i2p_router_info:to_binary(maps:get(ri, Local)),
+                erlang:system_time(millisecond)
+            )
+        end,
+        [C1, C2]
+    ),
+    Drawn = [
+        begin
+            {ok, RI, _Opts} = i2p_peertest_coord:select_charlie(#{hash => <<0:256>>}, undefined),
+            i2p_router_info:hash(RI)
+        end
+     || _ <- lists:seq(1, 50)
+    ],
+    lists:foreach(
+        fun(Local) ->
+            Hash = i2p_router_info:hash(maps:get(ri, Local)),
+            case lists:member(Hash, Drawn) of
+                true -> ok;
+                false -> erlang:error({candidate_never_drawn, Hash})
+            end
+        end,
+        [C1, C2]
+    ).
+
 %% ---------------------------------------------------------------------------
 %% External-address publication from a controlled peer test
 %% ---------------------------------------------------------------------------
@@ -900,6 +1095,7 @@ auto_selected_charlie_publishes_external_address(_Config) ->
         %% state rather than only on the predicate that ended the wait.
         {ok, Host, AlicePort} = published_ssu2_endpoint(Peer),
         {ok, Host, AlicePort} = published_ri_endpoint(Peer),
+        assert_i2pd_published_form(Peer),
         assert_charlie_flow_counters(Before, i2p_counters:snapshot())
     after
         publication_stop(Ctx)
@@ -1839,6 +2035,21 @@ published_ri_endpoint(Peer) ->
         {ok, #{published := true, host := Host, port := Port}} -> {ok, Host, Port};
         Other -> Other
     end.
+
+%% The RouterInfo read back from the signed wire must use i2pd's published
+%% address forms, not merely carry the right endpoint: NTCP2 cost 3 with no
+%% `caps` option, SSU2 cost 8 (i2pd COST_SSU2_DIRECT) with caps `BC`.
+assert_i2pd_published_form(Peer) ->
+    #{local := #{ri := RI}} = sys:get_state(Peer),
+    {ok, Decoded} = i2p_router_info:parse(i2p_router_info:to_binary(RI)),
+    Addresses = i2p_router_info:addresses(Decoded),
+    [NTCP2] = [A || A <- Addresses, maps:get(transport, A) =:= <<"NTCP2">>],
+    3 = maps:get(cost, NTCP2),
+    false = maps:is_key(<<"caps">>, maps:get(options, NTCP2)),
+    [SSU2] = [A || A <- Addresses, maps:get(transport, A) =:= <<"SSU2">>],
+    8 = maps:get(cost, SSU2),
+    <<"BC">> = maps:get(<<"caps">>, maps:get(options, SSU2)),
+    ok.
 
 %% Like `peer_local/0`, but the published SSU2 address advertises `Port` —
 %% so a selection fixture can point a candidate at a dead endpoint.

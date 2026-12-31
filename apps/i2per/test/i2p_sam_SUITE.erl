@@ -1011,7 +1011,7 @@ stream_connect_conn_dies_before_established(_Config) ->
         ServerId = i2p_keys:from_keys(DPub, SigPub),
         RemoteB64 = i2p_keys:encode_b64(i2p_keys:to_binary(ServerId)),
         NowSec = erlang:system_time(second),
-        EndMs = (erlang:system_time(millisecond) + 60000) band 16#FFFFFFFF,
+        EndMs = (erlang:system_time(second) + 60) * 1000,
         LS =
             i2p_leaset:build(
                 ServerId,
@@ -1274,7 +1274,7 @@ stream_handshake(_Config) ->
         RecvID = 900,
         GwHash = crypto:strong_rand_bytes(32),
         ok = inject_inbound_entry(RecvID, GwHash),
-        EndMs = (erlang:system_time(millisecond) + 60000) band 16#FFFFFFFF,
+        EndMs = (erlang:system_time(second) + 60) * 1000,
         LS =
             i2p_leaset:build(
                 ServerId,

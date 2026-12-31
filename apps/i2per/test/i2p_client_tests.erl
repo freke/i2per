@@ -102,3 +102,27 @@ fixture_ls(OffsetMsList) ->
             OffsetMsList
         ),
     i2p_leaset:build(Identity, erlang:system_time(second), 1, lists:flatten(Leases), Seed).
+
+%% v1 LeaseSets select from their 8-byte millisecond end dates, and an
+%% expired set selects nothing - the same contract as the v2 picker.
+pick_lease_v1_freshest_test() ->
+    Now = erlang:system_time(millisecond),
+    LS = #{
+        leases => [
+            #{gateway => <<1:256>>, tunnel_id => 1, end_date => Now + 60_000},
+            #{gateway => <<2:256>>, tunnel_id => 2, end_date => Now + 120_000},
+            #{gateway => <<3:256>>, tunnel_id => 3, end_date => Now - 60_000}
+        ]
+    },
+    ?assertEqual({ok, {<<2:256>>, 2}}, i2p_client:pick_lease_v1(LS, Now)).
+
+pick_lease_v1_all_expired_test() ->
+    Now = erlang:system_time(millisecond),
+    LS = #{leases => [#{gateway => <<1:256>>, tunnel_id => 1, end_date => Now - 1}]},
+    ?assertEqual(error, i2p_client:pick_lease_v1(LS, Now)).
+
+%% The one-argument form reads the wall clock.
+pick_lease_v1_now_test() ->
+    Now = erlang:system_time(millisecond),
+    LS = #{leases => [#{gateway => <<1:256>>, tunnel_id => 1, end_date => Now + 60_000}]},
+    ?assertMatch({ok, {_, 1}}, i2p_client:pick_lease_v1(LS)).

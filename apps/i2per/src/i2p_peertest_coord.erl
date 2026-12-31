@@ -51,6 +51,7 @@ answered with the deterministic "no Charlie available" reject (code 2).
     port/1,
     dial_charlie/3,
     charlie_sess/1,
+    select_charlie/2,
     stop/1
 ]).
 %% gen_server
@@ -449,20 +450,26 @@ send_held_alice_ri(CharlieSess, State) ->
         undefined -> ok
     end.
 
-%% Pick one qualifying Charlie from the NetDb: SSU2 address with the `B`
-%% peer-test capability and a published host/port, excluding ourselves and
-%% Alice. Uniform random among candidates.
-%%
-%% Alice is excluded because she is an ordinary router that publishes an SSU2
-%% address with `B`, so her own RouterInfo is in our NetDb and the draw can
-%% otherwise return her: she would then test herself, and messages 5-7 would run
-%% Alice-to-Alice, which says nothing about her reachability. The chance rises as
-%% the NetDb shrinks.
-%%
-%% `published` here means `f:i2p_router_info:ssu2_address_options/1` reported a
-%% host and port present -- loopback and private addresses included -- not that
-%% the address is publicly reachable. That is deliberate: the local test harness
-%% advertises `127.0.0.1` candidates, so a reachability filter would break it.
+-doc """
+Pick one qualifying Charlie from the NetDb.
+
+A candidate has an SSU2 address with the `B` peer-test capability and a
+published host/port, and is neither ourselves nor `AliceHash` (`undefined`
+excludes nobody). The draw is uniform among candidates.
+
+Alice is excluded because she is an ordinary router that publishes an SSU2
+address with `B`, so her own RouterInfo is in our NetDb and the draw could
+otherwise return her: she would test herself, and messages 5-7 would run
+Alice-to-Alice, which says nothing about her reachability.
+
+`published` means the address carries a host and port -- loopback and private
+addresses included -- not that it is publicly reachable. That is deliberate:
+the local test harness advertises `127.0.0.1` candidates, so a reachability
+filter would break it.
+
+Exported so a test can assert the draw reaches every candidate, not only the
+first.
+""".
 -spec select_charlie(#{hash := i2p_crypto:hash(), _ => _}, i2p_crypto:hash() | undefined) ->
     {ok, i2p_router_info:router_info(), map()} | {error, no_candidate}.
 select_charlie(#{hash := OurHash}, AliceHash) ->
@@ -485,11 +492,21 @@ select_charlie(#{hash := OurHash}, AliceHash) ->
             {ok, RI, Opts}
     end.
 
-%% Per-Alice rate limit: true when a dial happened within the window.
+%% Per-Alice rate limit: true when a dial happened within the window. The
+%% window is the define unless the app env overrides it: a test that proves
+%% the limit by waiting out a real minute would be a test nobody runs, and
+%% `alice_rate_limit_ms` is the same kind of seam as `handshake_retry_ms`.
+%% 0 disables the limit.
 rate_limited(AliceHash, State) ->
     Now = erlang:system_time(millisecond),
     Last = maps:get(AliceHash, maps:get(alice_rate_limits, State, #{}), 0),
-    Now - Last < ?ALICE_RATE_LIMIT_MS.
+    Now - Last < alice_rate_limit_ms().
+
+alice_rate_limit_ms() ->
+    case application:get_env(i2per, alice_rate_limit_ms) of
+        {ok, Ms} when is_integer(Ms), Ms >= 0 -> Ms;
+        _ -> ?ALICE_RATE_LIMIT_MS
+    end.
 
 %% Reply to Alice with the deterministic "no Charlie available" reject (code 2).
 reply_reject(Pid, Nonce, Ts, Port, Ip) ->

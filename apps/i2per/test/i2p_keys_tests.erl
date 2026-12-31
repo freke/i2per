@@ -222,3 +222,26 @@ from_b64_error_test() ->
         {error, {unsupported_identity, {0, 0}}},
         i2p_keys:from_b64(NullB64)
     ).
+
+%%% --------------------------------------------------------------------------
+%%% Destination identities (ElGamal accepted)
+%%% --------------------------------------------------------------------------
+
+elgamal_destination_test() ->
+    CPub = crypto:strong_rand_bytes(256),
+    Pad = crypto:strong_rand_bytes(96),
+    SPub = crypto:strong_rand_bytes(32),
+    Bin = <<CPub/binary, Pad/binary, SPub/binary, 5, 0, 4, 0, 7, 0, 0>>,
+    %% The router identity parser stays strict: X25519 only.
+    ?assertEqual({error, {unsupported_identity, {7, 0}}}, i2p_keys:parse(Bin)),
+    {ok, Id} = i2p_keys:parse_destination(Bin),
+    ?assertEqual(CPub, i2p_keys:public_key(Id)),
+    ?assertEqual(SPub, i2p_keys:signing_key(Id)),
+    ?assertEqual(Pad, i2p_keys:padding(Id)),
+    ?assertEqual(0, i2p_keys:crypt_type(Id)),
+    ?assertEqual(Bin, i2p_keys:to_binary(Id)),
+    ?assertEqual({ok, Id}, i2p_keys:from_b64_destination(i2p_keys:to_b64(Id))).
+
+ecies_destination_test() ->
+    Id = i2p_keys:generate_identity(),
+    ?assertEqual({ok, Id}, i2p_keys:parse_destination(i2p_keys:to_binary(Id))).

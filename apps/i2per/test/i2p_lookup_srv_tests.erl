@@ -416,6 +416,28 @@ send_on_a_live_tunnel_does_not_count_test() ->
         ?assertEqual(0, lookup_request_drops())
     end).
 
+%% The reply fields name the reply tunnel's GATEWAY (i2pd:
+%% replyTunnel->GetNextIdentHash() / GetNextTunnelID()), never our own hash and
+%% endpoint ID: a responder sends TunnelGateway to the gateway, and using our
+%% endpoint ID sends it to a tunnel ID we are not the gateway of, where it is
+%% silently dropped.
+reply_tunnel_fields_name_the_gateway_test() ->
+    with_lookup_sends(ok, fun() ->
+        ok = i2p_lookup_srv:send_lookup(pending(), <<2:256>>, <<3:256>>, ?HASH),
+        receive
+            {captured_wire, Wire} ->
+                {ok, #{body := Body}} = i2p_i2np:decode_std(Wire),
+                {ok, #{from := From, delivery := Delivery, ecies_reply := Ecies}} =
+                    i2p_i2np:decode_db_lookup(Body),
+                ?assertEqual(<<9:256>>, From),
+                ?assertEqual(#{tunnel_id => 1}, Delivery),
+                %% i2pd's shape: the reply is encrypted to our session key.
+                ?assertMatch(#{reply_key := _, reply_tag := _}, Ecies)
+        after 0 ->
+            erlang:error(no_captured_wire)
+        end
+    end).
+
 %% Declared before anything moves, so "measured and zero" is distinguishable
 %% from "not measured yet" -- the property that lets a consumer trust the
 %% zero it reads before the first drop. Absent from the read API, a consumer
@@ -450,12 +472,17 @@ with_lookup_sends(Answer, Fun) ->
 lookup_srv_stub(Answer) ->
     receive
         {'$gen_call', From, pick_lookup_inbound} ->
-            gen_server:reply(From, {ok, 1, #{}}),
+            %% A reply-tunnel entry as the manager stores it: the map key is
+            %% our endpoint receive ID, and the gateway is the first hop.
+            gen_server:reply(
+                From, {ok, 3, #{tunnel_ids => [1, 2, 3], router_hashes => [<<9:256>>]}}
+            ),
             lookup_srv_stub(Answer);
         {'$gen_call', From, pick_lookup_outbound} ->
             gen_server:reply(From, {ok, 2, #{}}),
             lookup_srv_stub(Answer);
-        {'$gen_call', From, {send_via_outbound, _Tid, _Delivery, _Wire}} ->
+        {'$gen_call', {Pid, _Tag} = From, {send_via_outbound, _Tid, _Delivery, Wire}} ->
+            Pid ! {captured_wire, Wire},
             gen_server:reply(From, Answer),
             lookup_srv_stub(Answer)
     end.
@@ -626,3 +653,30 @@ ensure_netdb() ->
         _Pid ->
             existing
     end.
+
+%% A reply's fate is readable from three counters: received at all, arrived
+%% with nothing waiting for it, or arrived for a lookup whose store was
+%% refused. A lookup that times out with `received` still zero therefore means
+%% the reply never arrived - a different fix from a reply that was unusable.
+lookup_reply_counters_test() ->
+    Owner = ensure_netdb(),
+    try
+        with_fresh_stats(fun() ->
+            {ok, State0} = i2p_lookup_srv:init([?HASH]),
+            {noreply, _} =
+                i2p_lookup_srv:handle_info({db_stored, ?HASH, lease, stored}, State0),
+            ?assertEqual(1, counter(lookup_replies_received)),
+            ?assertEqual(1, counter(lookup_replies_no_pending)),
+            ?assertEqual(0, counter(lookup_replies_store_failed)),
+            Reason = {refused_with_reason, older},
+            resolve_stored_with(?HASH, lease, {not_stored, Reason}, caller()),
+            ?assertEqual(2, counter(lookup_replies_received)),
+            ?assertEqual(1, counter(lookup_replies_no_pending)),
+            ?assertEqual(1, counter(lookup_replies_store_failed))
+        end)
+    after
+        stop_netdb(Owner)
+    end.
+
+counter(Name) ->
+    maps:get(Name, i2p_counters:snapshot()).

@@ -119,9 +119,12 @@ i2p_peer:stop().
     relay_introducers/0,
     send_when_ready/2,
     status/0,
+    connected_peers/0,
     dialed/0,
     router_hash/0,
     register_pending_reply/2,
+    register_lookup_reply/1,
+    deliver_lookup_reply/1,
     db_lookup_reply_unwrap/2,
     handle_db_lookup_reply/4,
     stop/0
@@ -420,6 +423,24 @@ status() ->
     gen_server:call(?MODULE, status).
 
 -doc """
+Return the hashes of peers with a live session.
+
+Both outbound sessions (`connected` peers) and inbound sessions count: either
+direction is a working two-way path, and hop selection wants the first hop on
+a path that already exists rather than one it has to dial cold. Answers `[]`
+when the peer manager is not running, so callers need no guard of their own.
+""".
+-spec connected_peers() -> [i2p_crypto:hash()].
+connected_peers() ->
+    case whereis(?MODULE) of
+        undefined -> [];
+        %% Short timeout: the tunnel manager calls this while building hops,
+        %% and this process may itself be waiting on the tunnel manager. The
+        %% preference is best-effort, so a timeout just answers [].
+        _ -> gen_server:call(?MODULE, connected_peers, 500)
+    end.
+
+-doc """
 Our own router identity hash.
 
 Output: the 32-byte SHA-256 hash of this router's RouterInfo identity — the
@@ -556,6 +577,13 @@ handle_call(status, _From, State) ->
     {reply, Summary, State};
 handle_call(dialed, _From, State) ->
     {reply, map_size(maps:get(inbound, State, #{})), State};
+handle_call(connected_peers, _From, State) ->
+    #{peers := Peers} = State,
+    Outbound = maps:keys(
+        maps:filter(fun(_Hash, #{status := Status}) -> Status =:= connected end, Peers)
+    ),
+    Inbound = [Hash || {_ConnPid, {Hash, _, _}} <- maps:to_list(maps:get(inbound, State, #{}))],
+    {reply, lists:usort(Outbound ++ Inbound), State};
 handle_call(relay_introducers, _From, State) ->
     {reply, relay_introducers(maps:get(relay_tags, State, #{})), State};
 handle_call(_Request, _From, State) ->
@@ -587,6 +615,10 @@ handle_cast({apply_external_address, IpBin, Port}, State) ->
 handle_cast({advertise_introducers, Introducers}, State) ->
     Local = i2p_identity:set_ssu2_introducers(maps:get(local, State), Introducers),
     {noreply, floodfill_publish(State#{local := Local})};
+handle_cast({register_lookup_reply, Keys}, State) ->
+    {noreply, register_pending_reply(Keys, State)};
+handle_cast({lookup_reply_garlic, GarlicBody}, State) ->
+    {noreply, handle_tunnel_lookup_reply(GarlicBody, State)};
 handle_cast({send_when_ready, PeerHash, Msg}, State) ->
     case peer_status(PeerHash, State) of
         connected ->
@@ -1730,7 +1762,7 @@ handle_dial_down(PeerHash, PeerState, Reason, State) ->
         true ->
             ok = i2p_counters:add(dials_escaped, 1),
             handle_connect_failed(
-                PeerHash, {dial_died, unwrap_ssu2_handshake_timeout(Reason)}, State1
+                PeerHash, {dial_died, unwrap_ssu2_exit(Reason)}, State1
             );
         false ->
             State1
@@ -1824,7 +1856,7 @@ init_connect(PeerHash, #{ri := RemoteRI}, Local) ->
 park_reported(_PeerHash, not_attempted) ->
     ok;
 park_reported(PeerHash, Reason) ->
-    NormalReason = unwrap_ssu2_handshake_timeout(Reason),
+    NormalReason = unwrap_ssu2_exit(Reason),
     ok = i2p_counters:add(ssu2_dials_parked, 1),
     ok = i2p_events:notify({ssu2_dial_parked, PeerHash, NormalReason}).
 
@@ -1833,10 +1865,18 @@ park_reported(PeerHash, Reason) ->
 %% child reports as a crash. It now stops with `{shutdown, {handshake_timeout,
 %% Phase}}` so no report is raised; unwrap that here so the peer-facing event
 %% and park reason keep their original shape (see #KA909BJ).
--spec unwrap_ssu2_handshake_timeout(term()) -> term().
-unwrap_ssu2_handshake_timeout({shutdown, {handshake_timeout, Phase}}) ->
+%%
+%% A Retry that grants no token is the same shape for the same reason: the
+%% responder refused the dial, the session leaves quietly, and the reason it
+%% carries (its Termination code) is what the park event has to name.
+-spec unwrap_ssu2_exit(term()) -> term().
+unwrap_ssu2_exit({shutdown, {handshake_timeout, Phase}}) ->
     {handshake_timeout, Phase};
-unwrap_ssu2_handshake_timeout(Reason) ->
+unwrap_ssu2_exit({shutdown, {retry_rejected, Reason}}) ->
+    {retry_rejected, Reason};
+unwrap_ssu2_exit({shutdown, {peer_fault, Cause}}) ->
+    {peer_fault, Cause};
+unwrap_ssu2_exit(Reason) ->
     Reason.
 
 %% Tell the manager which transport this dial is about to attempt, before it
@@ -2016,7 +2056,7 @@ direct_ssu2_connect(PeerHash, RemoteOpts, Local) ->
 %% `undefined` for firewalled remotes and which carries `published` /
 %% `introducers` bookkeeping on top) down to the concrete dialable
 %% `remote_opts()` map the conn dial requires — host/port as concrete
-%% values and only the five keys its success typing accepts. Returns
+%% values and only the keys its success typing accepts. Returns
 %% `{ok, DialableOpts}` when the published SSU2 address is really a
 %% concrete host/port, `error` otherwise (firewalled remote).
 -spec dialable_remote_opts(map()) -> {ok, i2p_ssu2_conn:remote_opts()} | error.
@@ -2030,7 +2070,8 @@ dialable_remote_opts(RemoteOpts) ->
                 port => Port,
                 intro_key => maps:get(intro_key, RemoteOpts),
                 peer_test => maps:get(peer_test, RemoteOpts),
-                static_key => maps:get(static_key, RemoteOpts)
+                static_key => maps:get(static_key, RemoteOpts),
+                pq => maps:get(pq, RemoteOpts, undefined)
             }};
         false ->
             error
@@ -2182,7 +2223,27 @@ handle_frame(ConnPid, Payload, State) ->
             State
     end.
 
-handle_block(ConnPid, Transport, #{type := 3, data := Data}, State) ->
+handle_block(ConnPid, Transport, Block, State) ->
+    %% Peer input is untrusted: a block that does not make sense is a
+    %% warning and a drop, never a crash in the shared peer manager.
+    try
+        handle_block_inner(ConnPid, Transport, Block, State)
+    catch
+        Class:Reason:Stack ->
+            logger:warning(
+                "dropped inbound I2NP block that did not make sense: transport=~p block=~p ~p:~p~n~p",
+                [
+                    Transport,
+                    maps:get(type, Block, undefined),
+                    Class,
+                    Reason,
+                    lists:sublist(Stack, 3)
+                ]
+            ),
+            State
+    end.
+
+handle_block_inner(ConnPid, Transport, #{type := 3, data := Data}, State) ->
     case i2p_i2np:decode(Data) of
         {ok, #{type := 1, body := Body, msg_id := MsgID}} ->
             handle_db_store(ConnPid, MsgID, Body, State);
@@ -2208,7 +2269,7 @@ handle_block(ConnPid, Transport, #{type := 3, data := Data}, State) ->
             stop_conn(ConnPid),
             State
     end;
-handle_block(_ConnPid, _Transport, _Block, State) ->
+handle_block_inner(_ConnPid, _Transport, _Block, State) ->
     State.
 
 -doc """
@@ -2268,6 +2329,10 @@ See #1Q4JREN.
     | {handshake_timeout, atom()}
     %% A datagram arrived and could not be used. Proof UDP works that way.
     | {protocol_error, atom()}
+    %% A datagram arrived and was a Retry granting no token: the responder
+    %% refused the dial. The number is its Termination reason (19 is
+    %% connection limits reached), `undefined` when it sent none.
+    | {retry_rejected, non_neg_integer() | undefined}
     %% The introducer leg: the introducer refused the relay, its response
     %% signature did not verify, or it refused to admit the session.
     | {relay_rejected, non_neg_integer()}
@@ -2626,13 +2691,13 @@ tunnel_lookup_reply(
         end,
     case i2p_tunnel_srv:pick_lookup_outbound() of
         {ok, OutTid, _Entry} ->
-            %% Builders stamp epoch-second expirations; the standard header
-            %% wants a relative millisecond lifetime.
+            %% The standard header's expiration is an absolute I2P Date in
+            %% milliseconds, not a relative lifetime.
             Wire =
                 i2p_i2np:encode_std(#{
                     type => maps:get(type, Msg),
                     msg_id => maps:get(msg_id, Msg),
-                    expiration_ms => 60_000,
+                    expiration_ms => erlang:system_time(millisecond) + 60_000,
                     body => maps:get(body, Msg)
                 }),
             reply_via_outbound(OutTid, {tunnel, FromHash, ReplyTid}, Wire);
@@ -2773,8 +2838,7 @@ register_pending_reply(#{reply_key := Key, reply_tag := Tag}, State) ->
         State
     ).
 
-%% `prune_pending_replies/2` — drop entries past `?ECIES_REPLY_TTL_MS`, then
-%% the oldest beyond `?ECIES_REPLY_MAX`: lookups outpace replies under a
+%% `prune_pending_replies/2` — drop entries past `?ECIES_REPLY_TTL_MS`, then%% the oldest beyond `?ECIES_REPLY_MAX`: lookups outpace replies under a
 %% flaky path, so the table must not grow without bound.
 -spec prune_pending_replies(map(), integer()) -> map().
 prune_pending_replies(Table, Now) ->
@@ -2789,6 +2853,39 @@ prune_pending_replies(Table, Now) ->
         false ->
             Pruned
     end.
+
+-doc """
+Record the reply keys of a DatabaseLookup that requested an ECIES reply.
+
+The lookup orchestrator (`m:i2p_lookup_srv`) is a separate process from this
+manager, so it hands the keys over and the table stays here, where the
+returning garlic is opened. A no-op when the manager is not running: a cast
+to an absent name is discarded, which is what a lookup sent while the router
+is shutting down should do.
+
+Input: `Keys` - `t:i2p_i2np:db_lookup_ecies/0`.
+Output: `ok`.
+""".
+-spec register_lookup_reply(i2p_i2np:db_lookup_ecies()) -> ok.
+register_lookup_reply(Keys) ->
+    gen_server:cast(?MODULE, {register_lookup_reply, Keys}).
+
+-doc """
+Offer an inbound garlic to the pending ECIES lookup replies.
+
+Called by the tunnel manager when garlic arriving at our inbound endpoint
+does not open under the router key: a lookup reply is encrypted to a session
+key we generated, not to the router. The unwrap happens in this process
+because the pending table lives in its state; a garlic that opens is handed
+back to the tunnel manager, whose clove dispatcher stores it and wakes the
+lookup, exactly as for a directly delivered reply.
+
+Input: `GarlicBody` - the I2NP body of the incoming type-11 message.
+Output: `ok`.
+""".
+-spec deliver_lookup_reply(binary()) -> ok.
+deliver_lookup_reply(GarlicBody) ->
+    gen_server:cast(?MODULE, {lookup_reply_garlic, GarlicBody}).
 
 -doc """
 Open an incoming Garlic body as the encrypted reply to one of our lookups.
@@ -2851,6 +2948,20 @@ handle_db_lookup_reply(ConnPid, Transport, Msg, State) ->
             end;
         error ->
             forward_to_tunnel(ConnPid, Msg, State),
+            State
+    end.
+
+%% handle_tunnel_lookup_reply/2 - an ECIES reply that arrived through our
+%% inbound tunnel. The garlic is opened here because the pending keys live in
+%% this process; the cloves go back to the tunnel manager, whose dispatcher
+%% stores the entry and wakes the waiting lookup.
+-spec handle_tunnel_lookup_reply(binary(), map()) -> map().
+handle_tunnel_lookup_reply(GarlicBody, State) ->
+    case db_lookup_reply_unwrap(GarlicBody, State) of
+        {ok, Cloves, State1} ->
+            i2p_tunnel_srv:dispatch_reply_cloves(Cloves),
+            State1;
+        error ->
             State
     end.
 

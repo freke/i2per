@@ -813,7 +813,7 @@ finish_outbound(Fabric, ObgwHash, Records, MsgID, Build, Entry) ->
             StdMsg = i2p_i2np:encode_std(#{
                 type => 11,
                 msg_id => maps:get(msg_id, Session),
-                expiration_ms => 60000,
+                expiration_ms => erlang:system_time(millisecond) + 60_000,
                 body => maps:get(body, Session)
             }),
             ok = relay_through_inbound(Entry, StdMsg),

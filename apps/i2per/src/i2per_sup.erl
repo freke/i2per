@@ -103,7 +103,8 @@ domain_children({ok, Local, Seeds, Listen}) ->
     ClientChildren =
         [
             sam_sup_child_spec(Local, Listen),
-            addressbook_child_spec()
+            addressbook_child_spec(),
+            i2p_ratchet_srv:child_spec([])
         ] ++ subs_children() ++ addressbook_pub_children(),
     OptionalChildren =
         coordinator_children({ok, Local, Seeds, Listen}) ++

@@ -14,7 +14,8 @@ Reads app env of `i2per_proxy`. Defaults match i2pd's proxy ports.
     sam_port/0,
     router_node/0,
     relay_idle_timeout/0,
-    max_http_response_bytes/0
+    max_http_response_bytes/0,
+    tunnel_lengths/0
 ]).
 
 -spec listen_host() -> binary() | inet:ip_address().
@@ -88,4 +89,21 @@ max_http_response_bytes() ->
     case application:get_env(i2per_proxy, max_http_response_bytes) of
         {ok, N} when is_integer(N), N > 0 -> N;
         _ -> 10 * 1024 * 1024
+    end.
+
+-doc """
+Tunnel length options for the proxy's SAM sessions.
+
+The hop counts handed to `i2p_sam_api:create_session/1` as
+`tunnel_lengths`; the same `in_len` / `out_len` keys a SAM client sets with
+`inbound.length` / `outbound.length`. Defaults to `#{}` (the router's
+default hop count). Set the `tunnel_lengths` map in the `i2per_proxy` app
+env - for example `#{in_len => 1, out_len => 1}` on a single-peer test
+network where default-length tunnels cannot be built.
+""".
+-spec tunnel_lengths() -> #{in_len => pos_integer(), out_len => pos_integer()}.
+tunnel_lengths() ->
+    case application:get_env(i2per_proxy, tunnel_lengths) of
+        {ok, Lengths} when is_map(Lengths) -> Lengths;
+        _ -> #{}
     end.

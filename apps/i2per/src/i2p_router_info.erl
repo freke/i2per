@@ -27,7 +27,8 @@ A RouterAddress is:
 
 ```
 cost             1 byte, lower = higher priority (NTCP2 published = 3,
-                 non-published = 14, matching i2pd COST_NTCP2_*)
+                 non-published = 14; SSU2 direct = 8, non-published = 15,
+                 matching i2pd's COST_* constants)
 expiration       8 bytes big-endian; must be 0 on the wire
 transport_style  String (for example, "NTCP2" or "SSU2")
 options          Mapping of address properties
@@ -102,6 +103,9 @@ encrypts.
 
 -define(COST_NTCP2_PUBLISHED, 3).
 -define(COST_NTCP2_NON_PUBLISHED, 14).
+%% i2pd RouterInfo.h: COST_SSU2_DIRECT = 8, COST_SSU2_NON_PUBLISHED = 15.
+-define(COST_SSU2_DIRECT, 8).
+-define(COST_SSU2_NON_PUBLISHED, 15).
 -define(KEYS_REGION_SIZE, 384).
 -define(SIG_LEN, 64).
 -define(MAX_INTRODUCERS, 3).
@@ -260,8 +264,8 @@ Input: `Host` — IP address string (binary); `Port` — TCP port; `StaticKey` �
 32-byte X25519 public key; `IV` — a 16-byte IV.
 Output: a `router_address()` with transport `<<"NTCP2">>`, cost 3, expiration
 0, and options `host`, `port`, `i` (IV, I2P Base64), `s` (static key, I2P
-Base64), `v=2` and `caps` (`<<"4">>` for an IPv4 host, `<<"6">>` for IPv6),
-matching i2pd's published NTCP2 address.
+Base64) and `v=2`, matching i2pd's published NTCP2 address. i2pd writes no
+`caps` option on a published NTCP2 address; the family is carried by `host`.
 """.
 -spec ntcp2_address(
     binary(),
@@ -277,7 +281,6 @@ ntcp2_address(Host, Port, StaticKey, IV) when
     byte_size(StaticKey) =:= 32,
     byte_size(IV) =:= 16
 ->
-    Caps = family_caps(Host),
     #{
         transport => <<"NTCP2">>,
         cost => ?COST_NTCP2_PUBLISHED,
@@ -287,8 +290,7 @@ ntcp2_address(Host, Port, StaticKey, IV) when
             <<"port">> => integer_to_binary(Port),
             <<"i">> => i2p_keys:encode_b64(IV),
             <<"s">> => i2p_keys:encode_b64(StaticKey),
-            <<"v">> => <<"2">>,
-            <<"caps">> => Caps
+            <<"v">> => <<"2">>
         }
     };
 ntcp2_address(_Host, _Port, _StaticKey, _IV) ->
@@ -332,9 +334,9 @@ Build an SSU2 RouterAddress announcing `Host`:`Port`.
 
 Input: host IP string; port; our X25519 static public key (option `s`) and
 our 32-byte introduction key (option `i`), both I2P Base64; version fixed
-to `v=2`. The `caps` option advertises the host family (`4`/`6`) plus `B`
-when this router participates in SSU2 peer tests (Bob relay / Charlie
-tester capability, see `docs/protocol.md`).
+to `v=2`. Cost is 8 (i2pd `COST_SSU2_DIRECT`) and `caps` is `BC` (peer-test
+Bob/Charlie plus introducer capability), the form i2pd writes for a
+published SSU2 address; the host family is carried by `host`, not `caps`.
 Output: a `t:router_address/0` with transport style `SSU2`.
 """.
 -spec ssu2_address(binary(), 1..65535, i2p_crypto:x25519_public_key(), binary()) ->
@@ -349,7 +351,7 @@ ssu2_address(Host, Port, StaticKey, IntroKey) when
 ->
     #{
         transport => <<"SSU2">>,
-        cost => ?COST_NTCP2_PUBLISHED,
+        cost => ?COST_SSU2_DIRECT,
         expiration => 0,
         options => #{
             <<"host">> => Host,
@@ -357,7 +359,7 @@ ssu2_address(Host, Port, StaticKey, IntroKey) when
             <<"i">> => i2p_keys:encode_b64(IntroKey),
             <<"s">> => i2p_keys:encode_b64(StaticKey),
             <<"v">> => <<"2">>,
-            <<"caps">> => ssu2_caps(Host)
+            <<"caps">> => <<"BC">>
         }
     };
 ssu2_address(_Host, _Port, _StaticKey, _IntroKey) ->
@@ -372,10 +374,10 @@ our 32-byte X25519 static public key (option `s`); `IntroKey` — our 32-byte
 introduction key (option `i`); `Introducers` — up to three `t:introducer/0`
 entries.
 Output: a `t:router_address/0` with transport style `SSU2`, the non-published
-cost (14), no `host`/`port` options, family `caps`, and the indexed introducer
-options `ih<i>`/`itag<i>`/`iexp<i>` (exact key scheme of i2pd's
-`ih`/`itag`/`iexp` and i2p-java's `PROP_INTRO_*`), with `exp` omitted for an
-introducer that carries none.
+cost (15, i2pd `COST_SSU2_NON_PUBLISHED`), no `host`/`port` options, family
+`caps`, and the indexed introducer options `ih<i>`/`itag<i>`/`iexp<i>` (exact
+key scheme of i2pd's `ih`/`itag`/`iexp` and i2p-java's `PROP_INTRO_*`), with
+`exp` omitted for an introducer that carries none.
 """.
 -spec ssu2_introducer_address(
     binary(),
@@ -391,7 +393,7 @@ ssu2_introducer_address(Host, StaticKey, IntroKey, Introducers) when
 ->
     #{
         transport => <<"SSU2">>,
-        cost => ?COST_NTCP2_NON_PUBLISHED,
+        cost => ?COST_SSU2_NON_PUBLISHED,
         expiration => 0,
         options =>
             maps:merge(
@@ -447,10 +449,13 @@ Extract the SSU2 connection parameters published in a RouterInfo.
 Input: a decoded RouterInfo.
 Output: `{ok, #{published := boolean(), host := undefined | binary(),
 port := undefined | 1..65535, static_key := key(), intro_key := key(),
-peer_test := boolean(), introducer := boolean(), introducers := [introducer()]}}`
+peer_test := boolean(), introducer := boolean(), pq := undefined | binary(),
+introducers := [introducer()]}}`
 from the first `SSU2`-style address carrying valid `s`/`i`/`v=2` options;
 `peer_test`/`introducer` are `true` when the advertised `caps` includes the `B`
-peer-test / `C` introducer capability, and `introducers` lists the published
+peer-test / `C` introducer capability, `pq` is the address's post-quantum
+capability kept verbatim (no consumer here implements a PQ handshake, but a
+decode failure has to name it), and `introducers` lists the published
 `ih<i>`/`itag<i>`/`iexp<i>` entries. A dialable address has
 `published := true` with its `host`/`port`; a firewalled router publishes a
 non-published address (`published := false`, `host := undefined`,
@@ -466,6 +471,7 @@ when no usable address exists.
         intro_key := binary(),
         peer_test := boolean(),
         introducer := boolean(),
+        pq := undefined | binary(),
         introducers := [introducer()]
     }}
     | error.
@@ -492,6 +498,13 @@ try_opts(Opts = #{<<"s">> := SB64, <<"i">> := IB64, <<"v">> := <<"2">>}) ->
                 intro_key => IKey,
                 peer_test => caps_has($B, Caps),
                 introducer => caps_has($C, Caps),
+                %% Kept verbatim rather than interpreted: a peer's PQ
+                %% capability is a handshake variant this router does not
+                %% implement, and the raw value is what a decode failure has
+                %% to name (i2pd writes one digit, other implementations a
+                %% comma-separated list, so parsing it here would lose the
+                %% evidence).
+                pq => maps:get(<<"pq">>, Opts, undefined),
                 introducers => parse_introducers(Opts)
             },
             case published_endpoint(Opts) of
@@ -893,18 +906,14 @@ decode_key_value(B64) ->
     end.
 
 %% Address-level `caps` flag from the host family: `4` for IPv4, `6` for
-%% IPv6 — i2pd reads this to recognize the NTCP2 transport as IPv4/6.
+%% IPv6 — i2pd reads this to recognize a non-published NTCP2/SSU2 transport as
+%% IPv4/6. Published addresses carry the transport capability letters instead
+%% (see `f:ssu2_address/4`), because their family is in `host`.
 family_caps(Host) ->
     case inet:parse_ipv4_address(binary_to_list(Host)) of
         {ok, _} -> <<"4">>;
         {error, _} -> <<"6">>
     end.
-
-%% SSU2 `caps` capability string: host family letter plus `B` (peer tests).
-%% The letters form a set, order-insensitive; `B` is what a Bob looks for
-%% when choosing a relay target and a Charlie when answering a test.
-ssu2_caps(Host) ->
-    <<(family_caps(Host))/binary, "B">>.
 
 caps_has(Cap, Caps) when is_binary(Caps) ->
     binary:match(Caps, <<Cap>>) =/= nomatch.
@@ -926,11 +935,16 @@ no other letters. Omitting the reject-tunnels flag `G` and providing a
 bandwidth class is what advertises transit eligibility — peers parse a fully
 specified `caps` and treat the router as a transit-default participant.
 
+%%
 Input: `Bandwidth` — one of the bandwidth class letters (uppercase); `Reachable`
 — `true` when the router has a dialable public address, `false` otherwise;
 `Floodfill` — `true` when the router acts as a floodfill.
-Output: the canonical `caps` value, e.g. `<<"RLf">>`, `<<"Ulf">>`, `<<"L">>`.
+Output: the canonical `caps` value, e.g. `<<"LR">>`, `<<"LfU">>`, `<<"L">>`.
 """.
+%% Order matches i2pd's `LocalRouterInfo::UpdateCapsProperty`: the bandwidth
+%% class first, then `f` for a floodfill, then the reachability flag. The
+%% letters are a set to consumers, but byte-for-byte parity starts with the
+%% same order.
 -spec caps_string(char(), boolean(), boolean()) -> binary().
 caps_string(Bandwidth, Reachable, Floodfill) ->
     case is_bandwidth(Bandwidth) of
@@ -945,7 +959,7 @@ caps_string(Bandwidth, Reachable, Floodfill) ->
                     true -> "f";
                     false -> ""
                 end,
-            list_to_binary([Reach, [Bandwidth], FF]);
+            list_to_binary([[Bandwidth], FF, Reach]);
         false ->
             error({bad_caps_bandwidth, Bandwidth})
     end.
@@ -965,15 +979,13 @@ validate_caps(Bin) when is_binary(Bin), byte_size(Bin) > 0 ->
 validate_caps(_) ->
     false.
 
-validate_caps_letters([], false, _Reach, _Flood) ->
-    false;
-validate_caps_letters([], true, _Reach, _Flood) ->
-    true;
+validate_caps_letters([], HasBandwidth, _Reach, _Flood) ->
+    HasBandwidth;
 validate_caps_letters([C | Rest], HasB, Reach, Flood) ->
     case {C, Reach, Flood} of
-        {$R, false, false} ->
+        {$R, false, _} ->
             validate_caps_letters(Rest, HasB, true, Flood);
-        {$U, false, false} ->
+        {$U, false, _} ->
             validate_caps_letters(Rest, HasB, true, Flood);
         {?FLOODFILL, _, false} ->
             validate_caps_letters(Rest, HasB, Reach, true);

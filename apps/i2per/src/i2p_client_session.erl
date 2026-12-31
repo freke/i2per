@@ -67,6 +67,7 @@ init(#{identity := Identity, crypto_priv := CPriv, sign_priv := SPriv} = Args) -
     Lengths = maps:get(tunnel_lengths, Args, #{}),
     Ephemeral = maps:get(ephemeral, Args, false),
     OwnerMon = monitor_owner(maps:get(owner, Args, undefined)),
+    ok = register_ratchet(DestHash, CPriv),
     State = #{
         identity => Identity,
         crypto_priv => CPriv,
@@ -190,7 +191,8 @@ handle_info({stream_data, Wire}, State) when is_binary(Wire) ->
 handle_info(_Msg, State) ->
     {noreply, State}.
 
-terminate(_Reason, State) ->
+terminate(_Reason, #{dest_hash := DestHash} = State) ->
+    _ = i2p_ratchet_srv:unregister_destination(DestHash),
     lists:foreach(
         fun(Conn) -> catch i2p_stream_conn:close(Conn) end,
         maps:keys(maps:get(conns, State, #{}))
@@ -215,6 +217,33 @@ ephemeral_stop(_) ->
     continue.
 
 %% ---- helpers ----
+
+%% Register this session's destination with the ratchet session manager: it
+%% owns the receive tags and the New Session Reply path. A server that is not
+%% running (hermetic unit tests) is not an error.
+-spec register_ratchet(i2p_crypto:hash(), i2p_crypto:x25519_private_key()) -> ok.
+register_ratchet(DestHash, CPriv) ->
+    _ = i2p_ratchet_srv:register_destination(DestHash, #{
+        crypto_priv => CPriv,
+        pid => self(),
+        send_fun => fun ratchet_send/2,
+        leaseset_fun => fun() -> ratchet_leaseset(DestHash) end
+    }),
+    ok.
+
+%% Inject a ratchet body towards a remote destination.
+ratchet_send(RemoteBin, Body) ->
+    case i2p_client:route_to_dest(RemoteBin) of
+        {ok, Route} -> i2p_client:send_wire(Route, Body);
+        error -> ok
+    end.
+
+%% Our signed LeaseSet2, as published to our own NetDb.
+ratchet_leaseset(DestHash) ->
+    case catch i2p_netdb_srv:find_ls(DestHash) of
+        {ok, LS} -> i2p_leaset:to_binary(LS);
+        _ -> undefined
+    end.
 
 monitor_owner(Owner) when is_pid(Owner) ->
     erlang:monitor(process, Owner);
@@ -243,7 +272,11 @@ do_stream_connect(Target, Owner, State) ->
                     ConnOpts = #{
                         role => connect,
                         owner => self(),
-                        send_fn => fun(Wire) -> i2p_client:send_wire(Route, Wire) end,
+                        send_fn => fun(Wire) ->
+                            i2p_client:send_wire(
+                                Route#{local_dest => maps:get(dest_hash, State)}, Wire
+                            )
+                        end,
                         local_seed => maps:get(sign_priv, State),
                         local_dest_bin => maps:get(dest_bin, State),
                         local_dest_hash => maps:get(dest_hash, State),
@@ -271,24 +304,38 @@ do_stream_connect(Target, Owner, State) ->
     end.
 
 resolve_target(Target) when is_binary(Target) ->
-    case i2p_keys:from_b64(Target) of
+    case i2p_keys:from_b64_destination(Target) of
         {ok, Identity} ->
             {ok, Target, i2p_keys:to_binary(Identity), i2p_keys:hash(Identity)};
         {error, _} ->
-            %% hostname / .b32: try address book, then naming
-            case i2p_addressbook:resolve(Target) of
-                {ok, DestB64} ->
-                    case i2p_keys:from_b64(DestB64) of
+            %% Not a base64 destination. A .b32.i2p name carries the hash, so
+            %% try the NetDb first; anything else goes through the address book.
+            case i2p_sam_parse:parse_b32_address(Target) of
+                {ok, DestHash} ->
+                    case i2p_client:find_lease_set_identity(DestHash) of
                         {ok, Id} ->
-                            {ok, DestB64, i2p_keys:to_binary(Id), i2p_keys:hash(Id)};
-                        {error, _} ->
-                            {error, bad_destination}
+                            {ok, i2p_keys:to_b64(Id), i2p_keys:to_binary(Id), DestHash};
+                        error ->
+                            resolve_book_target(Target)
                     end;
-                {error, _} ->
-                    {error, not_found}
+                error ->
+                    resolve_book_target(Target)
             end
     end;
 resolve_target(Target) when is_list(Target) ->
     resolve_target(list_to_binary(Target));
 resolve_target(Target) when is_map(Target) ->
     {error, bad_target}.
+
+resolve_book_target(Target) ->
+    case i2p_addressbook:resolve(Target) of
+        {ok, DestB64} ->
+            case i2p_keys:from_b64_destination(DestB64) of
+                {ok, Id} ->
+                    {ok, DestB64, i2p_keys:to_binary(Id), i2p_keys:hash(Id)};
+                {error, _} ->
+                    {error, bad_destination}
+            end;
+        {error, _} ->
+            {error, not_found}
+    end.

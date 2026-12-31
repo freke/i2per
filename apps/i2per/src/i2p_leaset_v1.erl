@@ -92,7 +92,7 @@ decode(Bin) when is_binary(Bin) ->
                     {error, too_short};
                 true ->
                     DestBin = binary:part(Bin, 0, DestSize),
-                    case i2p_keys:parse(DestBin) of
+                    case i2p_keys:parse_destination(DestBin) of
                         {ok, Identity} ->
                             parse_body(Identity, DestBin, Bin, DestSize);
                         {error, Reason} ->

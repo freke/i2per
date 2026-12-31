@@ -389,7 +389,10 @@ run_handshake(bob, #{sock := Sock, local := Local, owner := Owner, handshake_tim
     case bob_handshake(Sock, Local) of
         {Keys, ba, ab, RemoteRI} ->
             enter_data_phase(Owner, Sock, Keys, ba, ab, Timer, RemoteRI);
-        error ->
+        {error, Phase} ->
+            %% Name the phase: a peer that dialed us and got no answer is
+            %% otherwise indistinguishable from a timeout on its side.
+            logger:debug("NTCP2 incoming handshake failed at ~p", [Phase]),
             exit({protocol_error, handshake})
     end.
 
@@ -488,7 +491,10 @@ data_loop(Owner, Sock, Send, Recv, RemoteHash, IdleRef, KeepaliveRef, InboundRun
                         InboundRun + 1
                     );
                 error ->
-                    exit({protocol_error, malformed_frame})
+                    %% A peer fault is a warning and a clean close, not a
+                    %% crash report: the frame came from the network.
+                    logger:warning("NTCP2 peer sent a malformed frame; closing connection"),
+                    exit({shutdown, {peer_fault, malformed_frame}})
             end;
         {tcp_closed, Sock} ->
             exit(normal);
@@ -549,7 +555,10 @@ handle_send_batch(Owner, Sock, Send, Recv, RemoteHash, IdleRef, KeepaliveRef, Co
                         0
                     );
                 error ->
-                    exit({protocol_error, malformed_frame})
+                    %% A peer fault is a warning and a clean close, not a
+                    %% crash report: the frame came from the network.
+                    logger:warning("NTCP2 peer sent a malformed frame; closing connection"),
+                    exit({shutdown, {peer_fault, malformed_frame}})
             end;
         {tcp_closed, Sock} ->
             exit(normal);
@@ -733,10 +742,10 @@ bob_handshake(Sock, #{static_priv := Priv, static_pub := Pub, hash := Hash, iv :
                     RemoteRI = remote_ri_from_payload(Payload),
                     {i2p_ntcp2:data_phase_keys(S3), ba, ab, RemoteRI};
                 error ->
-                    error
+                    {error, msg3}
             end;
         error ->
-            error
+            {error, msg1}
     end.
 
 %%%%%%% %%% Internal %%%%%%%

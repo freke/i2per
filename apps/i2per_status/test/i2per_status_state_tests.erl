@@ -117,3 +117,31 @@ terminate_and_code_change_test() ->
 %% the second description that drifts.
 zero_counters() ->
     maps:from_list([{Key, 0} || Key <- i2per_status_state:known_event_keys()]).
+
+%% The join phase is what tells an operator "still connecting" from "broken":
+%% offline with no view, idle without live participation, starting before any
+%% RouterInfo, building until both client pools are up, ready after.
+network_phase_test() ->
+    Base = #{
+        router_node => node(),
+        subscribed => true,
+        online => true,
+        events => zero_counters()
+    },
+    View = fun(Cfg, Ri, Out, In) ->
+        #{
+            config => Cfg,
+            netdb => #{ri => Ri, ls => 0},
+            tunnels => #{outbound => Out, inbound => In}
+        }
+    end,
+    Phase = fun(State) ->
+        {reply, Snap, _State} = i2per_status_state:handle_call(snapshot, undefined, State),
+        maps:get(network_phase, Snap)
+    end,
+    ?assertEqual(offline, Phase(Base#{view => #{}})),
+    ?assertEqual(idle, Phase(Base#{view => View(#{live_network => false}, 0, 0, 0)})),
+    ?assertEqual(starting, Phase(Base#{view => View(#{live_network => true}, 0, 0, 0)})),
+    ?assertEqual(building, Phase(Base#{view => View(#{live_network => true}, 10, 0, 1)})),
+    ?assertEqual(building, Phase(Base#{view => View(#{live_network => true}, 10, 1, 0)})),
+    ?assertEqual(ready, Phase(Base#{view => View(#{live_network => true}, 10, 1, 1)})).

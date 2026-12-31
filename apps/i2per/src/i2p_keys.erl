@@ -66,6 +66,8 @@ reference i2p-java and i2pd implementations.
     crypt_type/1,
     to_b64/1,
     from_b64/1,
+    parse_destination/1,
+    from_b64_destination/1,
     encode_b64/1,
     decode_b64/1,
     to_b32/1,
@@ -77,12 +79,16 @@ reference i2p-java and i2pd implementations.
 -doc """
 A parsed standard identity: the full wire bytes plus the extracted fields.
 
-Only the X25519 + Ed25519 key types (`sig_type` 7, `crypt_type` 4) are
-represented; other key types are rejected by `parse/1`.
+Two crypto types are represented, because the network uses both: X25519 +
+Ed25519 (`sig_type` 7, `crypt_type` 4) for routers and modern destinations, and
+Ed25519 + ElGamal (`sig_type` 7, `crypt_type` 0) for classic destinations. The
+ElGamal form is only accepted by `f:parse_destination/1`; `f:parse/1` stays
+strict to X25519 because the router's transport code treats `crypto_key` as an
+X25519 key.
 """.
 -opaque identity() :: #{
     binary := binary(),
-    crypto_key := i2p_crypto:x25519_public_key(),
+    crypto_key := binary(),
     signing_key := i2p_crypto:ed25519_public_key(),
     padding := binary(),
     cert := binary(),
@@ -98,6 +104,7 @@ represented; other key types are rejected by `parse/1`.
 -define(CERT_TYPE_KEY, 5).
 -define(SIG_TYPE_ED25519, 7).
 -define(CRYPT_TYPE_X25519, 4).
+-define(CRYPT_TYPE_ELGAMAL, 0).
 -define(B64_ALPHABET, <<"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~">>).
 -define(B32_ALPHABET, <<"abcdefghijklmnopqrstuvwxyz234567">>).
 
@@ -215,20 +222,40 @@ NULL or KEY certificate; `{error, Reason}` otherwise. Reasons: `too_short`,
 `badarg`, `{bad_cert_length, N}`, `{unknown_cert_type, N}`,
 `{unsupported_identity, {SigType, CryptType}}` (recognized key types outside
 X25519 + Ed25519, including the ElGamal + DSA pair implied by a NULL
-certificate), or `{unsupported_identity, short_key_cert}` for a KEY
+certificate; `f:parse_destination/1` is the variant that accepts Ed25519 +
+ElGamal destinations), or `{unsupported_identity, short_key_cert}` for a KEY
 certificate shorter than 4 bytes.
 """.
 -spec parse(binary()) -> {ok, identity()} | {error, term()}.
-parse(Bin) when is_binary(Bin) ->
+parse(Bin) ->
+    parse_identity(Bin, router).
+
+-doc """
+Parse a Destination identity, accepting the classic ElGamal crypto type.
+
+Destinations on the live network are mostly Ed25519 + ElGamal (`sig_type` 7,
+`crypt_type` 0), which `f:parse/1` rejects because it is also the router
+identity parser. This variant accepts both ElGamal and X25519 destinations and
+is what the client and LeaseSet paths use.
+
+Input: `Bin` — the destination wire bytes.
+Output: `{ok, identity()}` or `{error, Reason}` (the reasons of `f:parse/1`).
+""".
+-spec parse_destination(binary()) -> {ok, identity()} | {error, term()}.
+parse_destination(Bin) ->
+    parse_identity(Bin, destination).
+
+-spec parse_identity(binary(), router | destination) -> {ok, identity()} | {error, term()}.
+parse_identity(Bin, Profile) when is_binary(Bin) ->
     Size = byte_size(Bin),
     case Size < ?KEYS_REGION_SIZE + 3 of
         true ->
             {error, too_short};
         false ->
             <<KeysRegion:?KEYS_REGION_SIZE/binary, Cert/binary>> = Bin,
-            parse_cert(KeysRegion, Cert)
+            parse_cert(KeysRegion, Cert, Profile)
     end;
-parse(_) ->
+parse_identity(_, _) ->
     {error, badarg}.
 
 -doc """
@@ -246,9 +273,11 @@ hash(#{binary := Bin}) ->
     crypto:hash(sha256, Bin).
 
 -doc """
-Return the X25519 encryption public key (32 bytes, crypto type 4).
+Return the encryption public key.
+
+32-byte X25519 for crypto type 4, 256-byte ElGamal for crypto type 0.
 """.
--spec public_key(identity()) -> i2p_crypto:x25519_public_key().
+-spec public_key(identity()) -> binary().
 public_key(#{crypto_key := Pub}) ->
     Pub.
 
@@ -260,7 +289,10 @@ signing_key(#{signing_key := Pub}) ->
     Pub.
 
 -doc """
-Return the padding bytes between the two keys (320 bytes for this key type).
+Return the padding bytes between the two keys.
+
+320 bytes for X25519 + Ed25519, 96 bytes for ElGamal + Ed25519: the keys
+region is 384 bytes either way.
 """.
 -spec padding(identity()) -> binary().
 padding(#{padding := Padding}) ->
@@ -318,6 +350,23 @@ from_b64(B64) ->
     end.
 
 -doc """
+Parse a Destination identity from its Base64 form, accepting ElGamal.
+
+As `f:from_b64/1`, but through `f:parse_destination/1`: a classic Ed25519 +
+ElGamal destination parses here where `f:from_b64/1` would reject it.
+
+Input: `B64` — the Base64 destination string.
+Output: `{ok, identity()}` or `{error, Reason}`.
+""".
+-spec from_b64_destination(binary() | string()) -> {ok, identity()} | {error, term()}.
+from_b64_destination(B64) ->
+    try decode_b64(B64) of
+        Bin -> parse_destination(Bin)
+    catch
+        error:badarg -> {error, badarg}
+    end.
+
+-doc """
 Encode bytes with the I2P Base64 alphabet (`A-Za-z0-9-~`), `=` padding added.
 
 Input: `Data` — any binary.
@@ -368,7 +417,7 @@ encode_b32(Bin) when is_binary(Bin) ->
 
 %%%%%%% %%% Internal %%%%%%%
 
-parse_cert(KeysRegion, Cert = <<?CERT_TYPE_KEY, Len:16/big, Payload/binary>>) ->
+parse_cert(KeysRegion, Cert = <<?CERT_TYPE_KEY, Len:16/big, Payload/binary>>, Profile) ->
     %% Stays a case: the scrutinee is compound ({byte_size(Payload), Len}) and
     %% the {_Size, Len} arm re-matches head-bound Len as an equality test —
     %% neither can become head clauses.
@@ -378,6 +427,8 @@ parse_cert(KeysRegion, Cert = <<?CERT_TYPE_KEY, Len:16/big, Payload/binary>>) ->
             case {Sig, Crypt, Extra} of
                 {?SIG_TYPE_ED25519, ?CRYPT_TYPE_X25519, <<>>} ->
                     {ok, extract_x25519_ed25519(KeysRegion, Cert)};
+                {?SIG_TYPE_ED25519, ?CRYPT_TYPE_ELGAMAL, <<>>} when Profile =:= destination ->
+                    {ok, extract_elgamal_ed25519(KeysRegion, Cert)};
                 {OtherSig, OtherCrypt, _Extra} ->
                     {error, {unsupported_identity, {OtherSig, OtherCrypt}}}
             end;
@@ -386,14 +437,17 @@ parse_cert(KeysRegion, Cert = <<?CERT_TYPE_KEY, Len:16/big, Payload/binary>>) ->
         {_Size, Len} ->
             {error, {bad_cert_length, Len}}
     end;
-parse_cert(_KeysRegion, <<?CERT_TYPE_NULL, 0, 0>>) ->
+parse_cert(_KeysRegion, <<?CERT_TYPE_NULL, 0, 0>>, _Profile) ->
     {error, {unsupported_identity, {0, 0}}};
-parse_cert(_KeysRegion, <<?CERT_TYPE_NULL, Len:16/big, _/binary>>) ->
+parse_cert(_KeysRegion, <<?CERT_TYPE_NULL, Len:16/big, _/binary>>, _Profile) ->
     {error, {bad_cert_length, Len}};
-parse_cert(_KeysRegion, <<Type, _/binary>>) ->
+parse_cert(_KeysRegion, <<Type, _/binary>>, _Profile) ->
     {error, {unknown_cert_type, Type}}.
 
 extract_x25519_ed25519(<<CryptoPub:32/binary, Padding:320/binary, SigningPub:32/binary>>, Cert) ->
+    build_map(CryptoPub, Padding, SigningPub, Cert).
+
+extract_elgamal_ed25519(<<CryptoPub:256/binary, Padding:96/binary, SigningPub:32/binary>>, Cert) ->
     build_map(CryptoPub, Padding, SigningPub, Cert).
 
 build_map(CryptoPub, Padding, SigningPub, Cert) ->

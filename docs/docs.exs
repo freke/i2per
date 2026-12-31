@@ -5,7 +5,7 @@
 # standalone `i2per_status` web service). Consumed by `scripts/gen-docs.sh`;
 # run via `just doc`.
 #
-#   ex_doc i2per 0.10.0 _build/default/lib/i2per/ebin \
+#   ex_doc i2per 0.0.10 _build/default/lib/i2per/ebin \
 #     _build/default/lib/i2per_status/ebin \
 #     --proglang erlang --config docs/docs.exs --output doc
 
@@ -25,7 +25,7 @@
     {"CHANGELOG.md", title: "Changelog"},
     {"docs/documentation.md", title: "Documentation Standards"},
     {"docs/protocol.md", title: "Protocol Reference"},
-    {"docs/parity.md", title: "i2pd Parity Target (1.0.0)"}
+    {"docs/parity.md", title: "i2pd Parity Target (0.1.0)"}
   ],
 
   groups_for_modules: [

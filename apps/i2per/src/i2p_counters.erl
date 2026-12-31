@@ -379,6 +379,17 @@ counters() ->
         %% which is why this is a counter reached through an exported helper
         %% rather than a case that races the window.
         lookup_replies_dropped_no_tunnel,
+        %% A store wake-up that reached the orchestrator at all, whatever its
+        %% outcome. `received` staying at zero while a lookup times out is the
+        %% proof the reply never arrived; a rising `no_pending` or
+        %% `store_failed` instead points at this side.
+        lookup_replies_received,
+        %% A wake-up for a key no pending lookup is waiting on (late, duplicate,
+        %% or the sibling LeaseSet format).
+        lookup_replies_no_pending,
+        %% A wake-up for a pending lookup whose store was refused. The reason
+        %% itself travels on the `lookup_failed` event.
+        lookup_replies_store_failed,
 
         %% %%%%% Tunnel manager: 0.9.68 tunnel testing %%%%%
         %%

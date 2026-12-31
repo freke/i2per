@@ -62,6 +62,7 @@ boolean() = i2p_peer_rep:avoided(PeerHash),
     start_link/0,
     connected/1,
     connect_failed/1,
+    build_failed/1,
     protect/1,
     avoided/1,
     status/0,
@@ -115,6 +116,19 @@ counter and `last_fail`. A no-op when the server is not running.
 -spec connect_failed(i2p_crypto:hash()) -> ok.
 connect_failed(Hash) ->
     cast({connect_failed, Hash}).
+
+-doc """
+Record that a peer never answered a tunnel build.
+
+Input: `Hash` — the first hop a build was handed to. Output: `ok`. Feeds the
+same `fail` counter as `f:connect_failed/1`: from the pool's side both are a
+peer not holding up its end of a path, and a separate counter would be a field
+nothing reads. Hop selection then avoids the peer once the record crosses the
+avoidance rule. A no-op when the server is not running.
+""".
+-spec build_failed(i2p_crypto:hash()) -> ok.
+build_failed(Hash) ->
+    cast({build_failed, Hash}).
 
 -doc """
 Exempt a peer from avoidance.
@@ -199,6 +213,8 @@ handle_call(_Request, _From, State) ->
 handle_cast({connected, Hash}, State) ->
     {noreply, record(Hash, ok, State)};
 handle_cast({connect_failed, Hash}, State) ->
+    {noreply, record(Hash, fail, State)};
+handle_cast({build_failed, Hash}, State) ->
     {noreply, record(Hash, fail, State)};
 handle_cast({protect, Hash}, #{protected := Protected} = State) ->
     {noreply, State#{protected := maps:put(Hash, true, Protected)}};

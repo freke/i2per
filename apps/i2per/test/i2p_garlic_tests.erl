@@ -532,3 +532,29 @@ existing_session_wrong_tag_test() ->
     Msg = i2p_garlic:wrap_existing_session([Clove], Key, Tag),
     {ok, #{data := Data}} = i2p_i2np:decode_garlic(maps:get(body, Msg)),
     ?assertEqual(error, i2p_garlic:unwrap_existing_session(Data, Key, OtherTag)).
+
+%%%%%%%%% ElGamal/AES Destination Wrap %%%%%%%%%
+
+wrap_elgamal_round_trip_test() ->
+    {Pub, Priv} = i2p_elgamal:keygen(),
+    DestHash = crypto:strong_rand_bytes(32),
+    Msg = <<1, 2, 3, 4, 5, 6, 7, 8, 9>>,
+    Body = i2p_garlic:wrap_elgamal(Pub, DestHash, Msg),
+    <<Len:32/big, ElgBlock:514/binary, AesBlock/binary>> = Body,
+    ?assertEqual(Len, 514 + byte_size(AesBlock)),
+    ?assertEqual(0, byte_size(AesBlock) rem 16),
+    %% Open the ElGamal block with the destination's private exponent, then
+    %% the AES block with the session key it carries.
+    {ok, <<SessionKey:32/binary, PreIV:32/binary, _/binary>>} =
+        i2p_elgamal:decrypt(Priv, ElgBlock),
+    <<IV:16/binary, _/binary>> = crypto:hash(sha256, PreIV),
+    Plain = i2p_crypto:aes256cbc_decrypt(SessionKey, IV, AesBlock),
+    <<0:16, PayloadLen:32/big, PayloadHash:32/binary, 0:8, Payload:PayloadLen/binary, _/binary>> =
+        Plain,
+    ?assertEqual(PayloadHash, crypto:hash(sha256, Payload)),
+    %% One destination-delivery clove carrying the I2NP message, then the
+    %% garlic trailer.
+    <<1:8, 16#40:8, CloveHash:32/binary, CloveMsg:9/binary, _CloveID:4/binary,
+        _CloveExpiration:64/big, 0:24, 0:24, _MsgID:4/binary, _Expiration:64/big>> = Payload,
+    ?assertEqual(DestHash, CloveHash),
+    ?assertEqual(Msg, CloveMsg).

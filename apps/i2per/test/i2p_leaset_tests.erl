@@ -73,14 +73,15 @@ max_leases_round_trip_test() ->
 lease_rows_are_40_bytes_test() ->
     Gateway = rand_hash(),
     TunnelID = 16#1020304,
-    EndDate = 16#51F61B40,
+    EndDateSec = 16#51F61B40,
+    EndDate = EndDateSec * 1000,
     Lease = #{gateway => Gateway, tunnel_id => TunnelID, end_date => EndDate},
     SeedKey = new_seed_key(),
     {Identity, Seed} = identity_seed(SeedKey),
     LS = i2p_leaset:build(Identity, now_sec(), 7, [Lease], Seed),
     Bin = i2p_leaset:to_binary(LS),
     %% the lease row is gateway(32) ‖ tunnelID(4 BE) ‖ endDate(4 BE) = 40 bytes
-    ExpectedRow = <<Gateway/binary, TunnelID:32/big, EndDate:32/big>>,
+    ExpectedRow = <<Gateway/binary, TunnelID:32/big, EndDateSec:32/big>>,
     ?assertEqual(40, byte_size(ExpectedRow)),
     ?assertNotEqual(nomatch, binary:match(Bin, ExpectedRow)),
     {ok, LS2} = i2p_leaset:decode(Bin),
@@ -158,18 +159,20 @@ unsupported_flags_rejected_test() ->
     WithFlag = <<Prefix/binary, Published:32/big, Expires:16/big, 16#01:16/big, Rest/binary>>,
     ?assertEqual({error, {unsupported_flags, 16#01}}, i2p_leaset:decode(WithFlag)).
 
-end_date_truncates_to_32_bits_test() ->
-    %% A real ms-since-epoch expiration exceeds 32 bits; like i2pd/Java
-    %% (writeInt((int) endDate)) build truncates it, and decode returns the
-    %% truncated value.
+end_date_is_written_as_seconds_test() ->
+    %% The LS2 lease wire field is 4 bytes of SECONDS (i2pd reads
+    %% bufbe32toh(...)*1000 and writes htobe32buf(..., ts) with ts in
+    %% seconds), while the map keeps milliseconds. Sub-second precision is
+    %% therefore lost in a round trip, and the remaining value is exact.
     SeedKey = new_seed_key(),
     {Identity, Seed} = identity_seed(SeedKey),
-    %% > 32 bits
-    EndDate = 16#1_51F61B40,
+    EndDate = (now_sec() + 90) * 1000 + 750,
     Lease = #{gateway => rand_hash(), tunnel_id => 1, end_date => EndDate},
-    LS = i2p_leaset:build(Identity, now_sec(), 7, [Lease], Seed),
+    LS = i2p_leaset:build(Identity, now_sec(), 600, [Lease], Seed),
     {ok, LS2} = i2p_leaset:decode(i2p_leaset:to_binary(LS)),
-    ?assertEqual([Lease#{end_date => EndDate band 16#FFFFFFFF}], i2p_leaset:leases(LS2)).
+    ?assertEqual(
+        [Lease#{end_date => (EndDate div 1000) * 1000}], i2p_leaset:leases(LS2)
+    ).
 
 %%% --------------------------------------------------------------------------
 %%% Time-window validation
@@ -179,25 +182,25 @@ valid_accepts_fresh_lease_set_test() ->
     SeedKey = new_seed_key(),
     {Identity, Seed} = identity_seed(SeedKey),
     NowSec = now_sec(),
-    LS = i2p_leaset:build(Identity, NowSec, 7, fixture_leases(1), Seed),
+    LS = i2p_leaset:build(Identity, NowSec, 600, fixture_leases(1), Seed),
     ?assertEqual(ok, i2p_leaset:valid(LS, NowSec)),
     %% still usable right up to the 12-minute threshold past the lifetime
-    ?assertEqual(ok, i2p_leaset:valid(LS, NowSec + 7 * 86400 + 12 * 60)).
+    ?assertEqual(ok, i2p_leaset:valid(LS, NowSec + 600 + 12 * 60)).
 
 valid_rejects_from_future_test() ->
     SeedKey = new_seed_key(),
     {Identity, Seed} = identity_seed(SeedKey),
     NowSec = now_sec(),
-    LS = i2p_leaset:build(Identity, NowSec + 2 * 60 + 1, 7, fixture_leases(1), Seed),
+    LS = i2p_leaset:build(Identity, NowSec + 2 * 60 + 1, 600, fixture_leases(1), Seed),
     ?assertEqual({error, from_future}, i2p_leaset:valid(LS, NowSec)).
 
 valid_rejects_expired_test() ->
     SeedKey = new_seed_key(),
     {Identity, Seed} = identity_seed(SeedKey),
     NowSec = now_sec(),
-    LS = i2p_leaset:build(Identity, NowSec, 1, fixture_leases(1), Seed),
-    ?assertEqual(ok, i2p_leaset:valid(LS, NowSec + 86400 + 12 * 60)),
-    ?assertEqual({error, expired}, i2p_leaset:valid(LS, NowSec + 86400 + 12 * 60 + 1)).
+    LS = i2p_leaset:build(Identity, NowSec, 600, fixture_leases(1), Seed),
+    ?assertEqual(ok, i2p_leaset:valid(LS, NowSec + 600 + 12 * 60)),
+    ?assertEqual({error, expired}, i2p_leaset:valid(LS, NowSec + 600 + 12 * 60 + 1)).
 
 %%% --------------------------------------------------------------------------
 %%% Fixtures
@@ -226,7 +229,7 @@ fixture_leases(N) ->
         #{
             gateway => rand_hash(),
             tunnel_id => N + 1,
-            end_date => (now_sec() * 1000 + 60 * 1000) band 16#FFFFFFFF
+            end_date => (now_sec() + 60) * 1000
         }
      || _ <- lists:seq(1, N)
     ].

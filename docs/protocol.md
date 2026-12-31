@@ -1,6 +1,6 @@
 # Protocol Reference
 
-This document describes the I2P wire formats implemented by i2per 0.10.0.
+This document describes the I2P wire formats implemented by i2per 0.0.10.
 Unsupported formats and release limitations are listed explicitly.
 
 All multi-byte integers in I2P are big-endian unless otherwise noted. Ed25519
@@ -12,8 +12,9 @@ in the [I2P documentation](https://i2p.net/en/docs/).
 
 ## Release boundaries
 
-The 0.10.0 release does not implement NTCP1, SSU1, I2CP, or the legacy
-ElGamal/AES garlic formats. SSU2 path migration is also outside this release.
+The 0.0.10 release does not implement NTCP1, SSU1, I2CP, the legacy
+ElGamal/AES garlic formats, or the post-quantum (ML-KEM) handshakes i2pd 2.59+
+offers in NTCP2 and SSU2. SSU2 path migration is also outside this release.
 LeaseSet v1 (store type 1), EncryptedLeaseSet (store type 5) and
 MetaLeaseSet (store type 7) are implemented (#VANCF02, #3G0Z06C), and
 Datagram2 (Proposal 163) is implemented with replay protection (#NTWZWTC).
@@ -26,11 +27,11 @@ requester's signature, checks the asserted endpoint, and punches, and the
 relay accept now grants a session token that Bob validates on the redirect
 (see #BFKFGY0, #98GAVQK). Automatic NetDb-driven Charlie selection is
 implemented (#6TGF083), and the tunnel build accepts up to 7 hops (#K62PQHJ).
-The sections below describe only behavior that is present in 0.10.0. 0.10.0 makes
+The sections below describe only behavior that is present in 0.0.10. 0.0.10 makes
 no wire-format changes over 0.8.0: the work is a parity audit against the tree,
 transport modularity (behaviour + registry), the SAM TCP listener becoming a
 thin translator onto i2p_sam_api, hermetic tests for the proxy/tun direct-call
-path, interop fixes and the 0.10.0 hardening; automatic Charlie selection and the raised hop cap are
+path, interop fixes and the 0.0.10 hardening; automatic Charlie selection and the raised hop cap are
 control-plane behaviour rather than wire format; the Charlie RelayResponse and
 HolePunch
 blocks and the measured-reachability caps remain as shipped in 0.3.0.
@@ -186,7 +187,7 @@ packet
 
 | Field | Size | Description |
 |-------|------|-------------|
-| Cost | 1 byte | NTCP2 published = 3; non-published = 14 |
+| Cost | 1 byte | NTCP2: published = 3, non-published = 14. SSU2: direct = 8, non-published = 15 (i2pd's `COST_*`) |
 | Expiration | 8 bytes | Big-endian ms; 0 means no expiry |
 | Style length | 1 byte | Length of the transport style string |
 | Style | N bytes | Transport name, e.g. `NTCP2`, `SSU2`, `HTTP` |
@@ -201,7 +202,15 @@ For a published NTCP2 address the options are:
 | `i` | 16-byte IV, I2P Base64 (24 chars) |
 | `s` | 32-byte X25519 static public key, I2P Base64 (44 chars) |
 | `v` | `2` |
-| `caps` | Address capability flag: `4` (IPv4) or `6` (IPv6), derived from the host |
+
+There is no `caps` option in this form: i2pd writes `caps` only on a
+non-published address, and the family is carried by `host`.
+
+A published SSU2 address uses cost `8` and carries `caps` as the transport
+capability letters `B` (peer test) and `C` (introducer), plus `host`, `port`,
+`i` (32-byte introduction key), `s` and `v=2`; the family comes from `host`.
+Its non-published introducer form uses cost `15`, family `caps` (`4`/`6`),
+no `host`/`port`, and indexed `ih<i>`/`itag<i>`/`iexp<i>` options.
 
 A firewalled client uses a non-published NTCP2 address instead. Its wire
 record has cost `14`, expiration `0`, style `NTCP2`, and only these options:
@@ -279,8 +288,9 @@ The local router composes its `caps` in `m:i2p_identity:build_local/4`:
   local boot.
 - **Floodfill** — `f` appended when `m:i2p_floodfill:is_floodfill/0` is true.
 
-Example values: `RL` (reachable/non-floodfill), `RLf` (reachable floodfill),
-`UL` (firewalled/non-published non-floodfill).
+Example values: `LR` (reachable/non-floodfill), `LfR` (reachable floodfill),
+`LU` (firewalled/non-published non-floodfill). The order matches i2pd's
+writer: bandwidth class, then `f`, then the reachability flag.
 
 **Validation** (mirrors i2pd `ReadFromBuffer`): the structure must parse, the
 timestamp must be non-zero, `netId` must equal 2, `router.version` must be
@@ -740,7 +750,7 @@ delivery instructions and I2NP payload. This is the **end-to-end** encryption
 layer — cloves are not decrypted by intermediate tunnel hops. Tunnels handle
 the hop-by-hop layered encryption at a lower level (see Tunnel Message below).
 
-This implementation uses ECIES-X25519-AEAD-Ribonly (the only garlic type
+This implementation uses ECIES-X25519-AEAD-Ratchet (the only garlic type
 supported by modern I2P routers). The legacy ElGamal/AES garlic format is
 not supported.
 
@@ -813,6 +823,13 @@ Each GarlicClove contains delivery instructions, an I2NP message, and
 metadata. Inside a garlic message the I2NP messages use the **short**
 NTCP2 header (type + msg\_id + expiration), not the standard 16-byte header.
 
+There is **no size field inside the clove**. The enclosing `GARLIC_CLOVE` TLV
+block (type 11) carries a 2-byte size for the whole clove, and the I2NP body
+runs to the end of that block. This matches the ECIES spec ("The I2NP message
+header is 9 bytes, with an identical format to that used in NTCP2") and i2pd's
+`CreateGarlicClove`/`HandleECIESx25519GarlicClove`, which read and write
+exactly those 9 bytes before the body.
+
 | Field | Size | Description |
 |-------|------|-------------|
 | Delivery Instructions | 1, 33, or 37 bytes | Local, destination/router, or tunnel form; see below |
@@ -868,19 +885,78 @@ sequenceDiagram
     R->>R: Parse TLV blocks, process each clove
 ```
 
-**The client path is one clove.** `i2p_client:wrap_payload/2` builds
-one LOCAL-delivery clove whose I2NP type is `31` (Data), with a random
+**The one-shot path is one clove.** `i2p_client:wrap_payload/2` builds
+one LOCAL-delivery clove whose I2NP type is `20` (Data), with a random
 4-byte message ID, a 60-second expiration, and the raw application or
 streaming packet as its body. It calls `i2p_garlic:wrap_router/2` with the
 Destination's X25519 public key. `i2p_client:send_wire/2` puts the resulting
 Garlic body in a standard-header I2NP type-11 message and injects it through
 the selected outbound tunnel toward the remote LeaseSet.
 
+This one-shot wrap is what router-directed garlic and routes without a
+local destination use. A route that names a local destination goes through
+the ratchet session manager instead (next section).
+
 The receiver calls `i2p_client:unwrap_payload/2`, Noise-N decrypts with the
-Destination private key, and requires exactly one type-`31` clove. The client
+Destination private key, and requires exactly one type-`20` clove. The client
 path does not add LeaseSet, DeliveryStatus, or other cloves. The generic garlic
 codec can carry multiple cloves, but that is not the path used for SAM streams
 or datagrams.
+
+### Destination ratchet (ECIES-X25519-AEAD-Ratchet)
+
+Destination-to-destination garlic does not use the one-shot wrap: an ECIES
+destination (crypto type 4) expects a ratchet session. `m:i2p_ratchet` is the
+Noise handshake, `m:i2p_ratchet_tagset` the tag and symmetric-key chains, and
+`m:i2p_ratchet_srv` the per-destination session manager. `i2p_client:send_wire/2`
+routes through the manager when the route carries `local_dest`, and
+`i2p_tunnel_relay` offers arriving garlic to it before the legacy one-shot path.
+
+**New Session (NS)** - `length(4 BE) ‖ elligator(aepk)(32) ‖ AEAD(apk) ‖ AEAD(payload)`
+
+- Noise IK with protocol name `Noise_IKelg2+hs2_25519_ChaChaPoly_SHA256`.
+- `h = SHA256(hh ‖ bpk)`, `ck = SHA256(name)`; `aepk` is the sender's
+  ephemeral X25519 key, Elligator2-encoded.
+- Static section: `apk` sealed under `MixKey(DH(aesk, bpk))`, zero nonce,
+  AD `h`. Payload section: sealed under `MixKey(DH(ask, bpk))`, zero nonce,
+  AD `h` after the static ciphertext.
+- **MixHash always mixes the raw X25519 public key, never the Elligator
+  representative.** Mixing the representative silently breaks the reply.
+- The payload must contain a DateTime block and should contain the sender's
+  LeaseSet as a garlic-clove block: without it the destination has no return
+  address and cannot route its reply.
+
+**New Session Reply (NSR)** - `tag(8) ‖ elligator(bepk)(32) ‖ AEAD(ZEROLEN) ‖ AEAD(payload)`
+
+- The tag is the first tag of the reply tag set, derived from the NS chain key:
+  `tagsetKey = HKDF(ck, ZEROLEN, "SessionReplyTags", 32)`, then
+  `DH_INITIALIZE(ck, tagsetKey)` and one `NextSessionTagRatchet`.
+- `h` mixes the tag, then `bepk`; `MixKey(DH(besk, aepk))`, then
+  `MixKey(DH(besk, apk))`.
+- The 16-byte reply key section is the AEAD of ZEROLEN. The payload key is
+  `HKDF(k_ba, ZEROLEN, "AttachPayloadKDF", 32)` with
+  `keydata = HKDF(ck, ZEROLEN, "", 64)`.
+- One or more NSRs may answer one NS, each with a fresh `bepk` and the next
+  reply tag. **An NSR is never answered**: after it both sides send Existing
+  Session messages, possibly an empty one as an explicit ACK.
+
+**Existing Session (ES)** - `tag(8) ‖ AEAD(payload)`
+
+- The tag selects the index; the symmetric key for that index seals the
+  payload with nonce `0:32 ‖ index:64/little` and the tag as AD.
+- Tags are single-use. Out-of-order messages open because skipped symmetric
+  keys are retained, but the very first index is consumed as the chain head.
+
+**Payload block types (ratchet, from the spec):** DateTime 0, SessionID 1,
+Termination 4, Options 5, NextKey 7, Ack 8, AckRequest 9, GarlicClove 11,
+Padding 254 - `type(1) ‖ size(2 BE) ‖ data`. The TLV table above describes the
+router garlic payload, whose numbering differs (e.g. NextKey is 4 there).
+
+**HKDF salt is 32 bytes.** i2pd passes 64-byte buffers as salts (tag chain,
+symmetric ratchet); OpenSSL uses only the first 32. Both of our sides sharing
+the mistake is invisible until an i2pd peer disagrees, so the tag and key
+chains are pinned by vectors re-derived from i2pd's algorithm in
+`i2p_ratchet_tagset_tests`.
 
 ### Tunnel Message
 
@@ -1387,7 +1463,9 @@ value is used as supplied. Each side then sets its outbound payload chunk size
 to the smaller of its local value and the normalized peer offer. The negotiated value limits application payload
 chunks; the streaming header and options are added around each chunk. This
 release has no RTT-based or window-based congestion control in the streaming
-layer; SSU2 gained both in 0.5.0.
+layer; SSU2 gained both in 0.5.0. The streaming send window is therefore a
+fixed bound, pinned by
+`i2p_stream_conn_SUITE:send_window_stays_fixed_after_ack`.
 
 **SAM integration.** `STREAM CONNECT` arrives on the stream's own socket and
 first tries same-router listener pairing, which reports `RESULT=OK`
@@ -2118,7 +2196,9 @@ Alice-outbound initiation is implemented. The coordinator now selects a
 qualifying Charlie from the NetDb automatically (SSU2 address with the `B`
 peer-test capability and a published host/port, uniform random, one per cycle,
 per-Alice 60s rate limit, code-2 reject on failure); the manual `dial_charlie/3`
-path remains for tests and operators.
+path remains for tests and operators. The rate-limit window is overridable via
+the `alice_rate_limit_ms` (`i2per` env) seam so a test can prove it without
+waiting a real minute; 0 disables it.
 
 ##### Peer Test block (type 10)
 

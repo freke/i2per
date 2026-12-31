@@ -56,7 +56,15 @@ handle_request(ClientSock, Info) ->
 
 try_core_fetch(Host, Request, ClientSock) ->
     Node = i2per_proxy_config:router_node(),
-    case catch erpc:call(Node, i2p_sam_api, create_session, [#{}], 5000) of
+    case
+        catch erpc:call(
+            Node,
+            i2p_sam_api,
+            create_session,
+            [#{tunnel_lengths => i2per_proxy_config:tunnel_lengths()}],
+            5000
+        )
+    of
         {ok, SessionPid, _DestB64} ->
             Target = Host,
             case
@@ -156,7 +164,15 @@ handle_connect(ClientSock, Info) ->
     Target = maps:get(url, Info),
     Host = strip_port(Target),
     Node = i2per_proxy_config:router_node(),
-    case catch erpc:call(Node, i2p_sam_api, create_session, [#{}], 5000) of
+    case
+        catch erpc:call(
+            Node,
+            i2p_sam_api,
+            create_session,
+            [#{tunnel_lengths => i2per_proxy_config:tunnel_lengths()}],
+            5000
+        )
+    of
         {ok, SessionPid, _DestB64} ->
             case
                 catch erpc:call(

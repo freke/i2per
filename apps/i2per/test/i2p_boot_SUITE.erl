@@ -273,20 +273,24 @@ boot_router_info_carries_caps(Config) ->
         {ok, _} = application:ensure_all_started(?APP),
         %% The operator boot builds Local exactly as i2per_sup does; the
         %% RouterInfo must parse under the strict validator and its NTCP2
-        %% address must carry the address-level caps flag (4 for IPv4).
+        %% address must be the published form. i2pd writes no address-level
+        %% `caps` on a published NTCP2 address -- the family is in `host`.
         {ok, Id} = i2p_identity:ensure_identity(Dir),
         Host = application:get_env(i2per, host, <<"127.0.0.1">>),
         Local = i2p_identity:build_local(Id, Host, Port, maps:get(sign_seed, Id)),
         RI = maps:get(ri, Local),
         ?assertMatch({ok, _}, i2p_router_info:parse(i2p_router_info:to_binary(RI))),
         [Addr] = i2p_router_info:addresses(RI),
-        ?assertEqual(<<"4">>, maps:get(<<"caps">>, maps:get(options, Addr))),
+        AddrOpts = maps:get(options, Addr),
+        ?assertEqual(Host, maps:get(<<"host">>, AddrOpts)),
+        ?assertEqual(integer_to_binary(Port), maps:get(<<"port">>, AddrOpts)),
+        ?assertEqual(false, maps:is_key(<<"caps">>, AddrOpts)),
         %% The router-level caps must be a spec-valid string. With
         %% `allow_private_host` no longer gating reachability (#JNJ3AB6) and
-        %% no measurement contradicting it yet, the default form is `RL`.
+        %% no measurement contradicting it yet, the default form is `LR`.
         RouterCaps = maps:get(<<"caps">>, i2p_router_info:options(RI)),
         ?assert(i2p_router_info:validate_caps(RouterCaps)),
-        ?assertEqual(<<"RL">>, RouterCaps)
+        ?assertEqual(<<"LR">>, RouterCaps)
     after
         application:stop(?APP),
         application:unset_env(?APP, data_dir),
@@ -956,7 +960,7 @@ assert_nonpublished_ssu2(Local) ->
      || A <- i2p_router_info:addresses(maps:get(ri, Local)),
         maps:get(transport, A) =:= <<"SSU2">>
     ],
-    ?assertEqual(14, maps:get(cost, Addr)),
+    ?assertEqual(15, maps:get(cost, Addr)),
     Opts = maps:get(options, Addr),
     ?assertEqual(undefined, maps:get(<<"host">>, Opts, undefined)),
     ?assertEqual(undefined, maps:get(<<"port">>, Opts, undefined)),

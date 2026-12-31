@@ -4,6 +4,23 @@ All notable changes to i2per are recorded here. Versions follow the OTP
 applications' own `{vsn, ...}`; the release tag is `v` + that version, and
 CI refuses a tag that disagrees.
 
+## Release numbering
+
+The numbering changed in December 2026. The schema is now:
+
+| Range | Meaning |
+|---|---|
+| `0.0.x` | Pre-parity work. The next release is **0.0.10**. |
+| `0.1.0` | Functional parity with i2pd: the same things work the same way. |
+| `0.2.0`–`0.9.x` | The design phase, once its milestones are defined. |
+| `1.0.0` | The first release that is uniquely i2per rather than an i2pd equivalent. |
+
+Entries below this section keep the version they were released under. Those
+tags were removed when the schema changed, so `0.10.0` and earlier are history,
+not version numbers the current line continues from. Every reference in this
+file to the old parity target (`1.0.0`) now reads `0.1.0`; `1.0.0` means only
+the first i2per-specific release.
+
 ## [Unreleased]
 
 ### Changed
@@ -81,6 +98,14 @@ CI refuses a tag that disagrees.
   (#JD5CHPH).
 
 ### Fixed
+
+- An SSU2 dial that the responder refused with a zero-token Retry (its
+  Termination block carrying the reason; 19 is connection limits) was handed
+  to the SessionCreated decoder and died `{protocol_error, created_decode}`:
+  a crash report for routine peer behaviour, with the peer's reason thrown
+  away. The refusal is now recognised, the park reason carries the peer's
+  Termination code, and a real decode failure names the stage it failed at
+  (#VG3CAM1).
 
 - Tunnel builds on a firewalled router could never complete: the nearest hop
   (and the OBEP under the direct reply fallback) must hand the build reply to
@@ -243,7 +268,7 @@ read unchanged.
 ### Changed
 
 - **Parity audit.** Every docs/parity.md verdict re-checked against the tree
-  with evidence citations; BOB/I2PControl formally excluded from 1.0.0 scope
+  with evidence citations; BOB/I2PControl formally excluded from 0.1.0 scope
   (#4Y3Q67H, #TV31DT0).
 - **README claims.** Three claims contradicted by the tree corrected (proxy
   methods, proxy SAM-only, tun listen_host) (#YQBPYTJ).
@@ -484,7 +509,7 @@ read unchanged.
   `counters_are_unique_test` and `add_is_a_no_op_while_the_owner_is_absent_test`
   can no longer be order-dependent (#PJZZFKR).
 - **Doc truth.** `docs/parity.md` no longer bills the Charlie hole punch as
-  1.0.0 material; 0.3.0 shipped it (#SMD2V01).
+  0.1.0 material; 0.3.0 shipped it (#SMD2V01).
 
 ### Fixed
 
@@ -735,8 +760,8 @@ tarball.
 
 ## [0.2.0] — 2026-10-07
 
-Promotes [`v0.2.0-rc1`](https://github.com/freke/i2per/releases/tag/v0.2.0-rc1)
-unchanged in behaviour: the tag carries the same tree plus this version bump and
+Promotes `v0.2.0-rc1` (tag since removed with the old numbering) unchanged in
+behaviour: the tag carried the same tree plus this version bump and
 the 0.2.0 documentation pass. The change list below is the release's; the
 release candidate is the same release before the version was final.
 
