@@ -19,6 +19,11 @@
 //! destructor no longer closes an fd a select may still be armed on: it
 //! requests `ERL_NIF_SELECT_STOP` first and lets the stop callback own the
 //! close, closing directly only when no select is active.
+//!
+//! An armed select keeps its resource alive until it is stopped (the runtime's
+//! documented contract), so the arming process is monitored: if it exits
+//! without calling `stop/1`, the resource's `down` callback tears the select
+//! down and the fd is closed there instead of being pinned forever.
 
 #![allow(non_snake_case)]
 
@@ -79,6 +84,12 @@ const RET_NOTSUP: ErlNifSelectFlags = 128;
 struct TunDev {
     fd: AtomicI32,
     io_lock: Mutex<()>,
+    /// The monitor on the process the current select notification is armed
+    /// for. A select keeps its resource alive until it is stopped, so without
+    /// this a dying owner would pin the fd forever; the `down` callback breaks
+    /// that. Guarded separately from `io_lock` (and always taken before it)
+    /// because `down` may run while an arm holds `io_lock`.
+    monitor: Mutex<Option<ErlNifMonitor>>,
 }
 
 static RES_TYPE: AtomicPtr<ErlNifResourceType> = AtomicPtr::new(std::ptr::null_mut());
@@ -186,8 +197,8 @@ unsafe extern "C" fn nif_load(
     let init = ErlNifResourceTypeInit {
         dtor: res_dtor as *const ErlNifResourceDtor,
         stop: res_stop as *const ErlNifResourceStop,
-        down: std::ptr::null(),
-        members: 2,
+        down: res_down as *const ErlNifResourceDown,
+        members: 3,
         dyncall: std::ptr::null(),
     };
     let ty = enif_open_resource_type_x(
@@ -206,31 +217,21 @@ unsafe extern "C" fn nif_load(
 
 // ---- lifecycle callbacks ----
 
-/// GC close. Cancel any armed select before closing, so the runtime cannot
-/// deliver readiness for a reused fd and the select teardown cannot race the
-/// close. `enif_select(SEL_STOP)` is invoked lock-free (like `nif_stop`):
-/// it may run `res_stop` synchronously on this thread, and `res_stop` takes
-/// `io_lock`, so holding the lock here would self-deadlock. When the stop
-/// callback runs — synchronously or later on a dirty scheduler — it owns the
-/// close; otherwise there was no active select and we close directly.
-unsafe extern "C" fn res_dtor(env: *mut ErlNifEnv, obj: *mut c_void) {
-    let dev = &*(obj as *mut TunDev);
+/// Close the fd the way `enif_select` requires: stop the select first and let
+/// the stop callback close, so the runtime can never deliver readiness for a
+/// descriptor that was already reused. Callback-free: must not be called while
+/// holding `io_lock` (the stop callback takes it). Idempotent through the
+/// `fd.swap(-1)`.
+unsafe fn stop_and_close(env: *mut ErlNifEnv, obj: *mut c_void, dev: &TunDev) {
     let fd = dev.fd.load(Ordering::Acquire);
     if fd >= 0 {
-        let rc = enif_select(
-            env,
-            fd,
-            SEL_STOP,
-            obj as *const c_void,
-            std::ptr::null(),
-            0,
-        );
+        let rc = enif_select(env, fd, SEL_STOP, obj as *const c_void, std::ptr::null(), 0);
         if rc & (RET_STOP_CALLED | RET_STOP_SCHEDULED) != 0 {
-            // res_stop ran or will run and owns the close. Do not close here.
+            // res_stop ran or will run and owns the close.
             return;
         }
-        // No active select (or a failed stop request): close directly.
     }
+    // No active select (or a failed stop request): close directly.
     let _io = dev.io_lock.lock().unwrap();
     let fd = dev.fd.swap(-1, Ordering::AcqRel);
     if fd >= 0 {
@@ -238,21 +239,67 @@ unsafe extern "C" fn res_dtor(env: *mut ErlNifEnv, obj: *mut c_void) {
     }
 }
 
+/// Forget the monitor on the armed recipient, if any. The lock is released
+/// before `enif_demonitor_process` so no callback can run under it.
+unsafe fn clear_monitor(env: *mut ErlNifEnv, obj: *mut c_void, dev: &TunDev) {
+    let mon = dev.monitor.lock().unwrap().take();
+    if let Some(mon) = mon {
+        enif_demonitor_process(env, obj as *const c_void, &mon);
+    }
+}
+
+/// GC close. Cancel any armed select before closing, so the runtime cannot
+/// deliver readiness for a reused fd and the select teardown cannot race the
+/// close.
+unsafe extern "C" fn res_dtor(env: *mut ErlNifEnv, obj: *mut c_void) {
+    let dev = &*(obj as *mut TunDev);
+    clear_monitor(env, obj, dev);
+    stop_and_close(env, obj, dev);
+}
+
 /// Stop delivery for `enif_select`. Runs on a dirty scheduler when the runtime
-/// tears the monitor down (or synchronously from `res_dtor`/`nif_stop`); the
-/// fd close happens here so a selected fd is never silently leaked. Idempotent:
-/// a descriptor already closed by another path is left alone.
+/// tears the select down (or synchronously from `enif_select(SEL_STOP)`); the
+/// fd close happens here so a selected fd is never silently leaked.
 unsafe extern "C" fn res_stop(
-    _env: *mut ErlNifEnv,
+    env: *mut ErlNifEnv,
     obj: *mut c_void,
     _event: ErlNifEvent,
     _is_direct_call: c_int,
 ) {
     let dev = &*(obj as *mut TunDev);
+    clear_monitor(env, obj, dev);
     let _io = dev.io_lock.lock().unwrap();
     let fd = dev.fd.swap(-1, Ordering::AcqRel);
     if fd >= 0 {
         libc::close(fd);
+    }
+}
+
+/// The monitored recipient exited. The select keeps the resource (and so the
+/// fd) alive until it is stopped, so a dead owner is exactly the case that
+/// must tear it down; otherwise the interface stays claimed forever.
+unsafe extern "C" fn res_down(
+    env: *mut ErlNifEnv,
+    obj: *mut c_void,
+    _pid: *mut ErlNifPid,
+    mon: *mut ErlNifMonitor,
+) {
+    let dev = &*(obj as *mut TunDev);
+    let ours = {
+        let mut slot = dev.monitor.lock().unwrap();
+        match slot.as_ref() {
+            // A down for a monitor an arm already replaced is stale: the
+            // select now belongs to a newer recipient, so leave it alone.
+            Some(stored) if enif_compare_monitors(stored, mon) == 0 => {
+                *slot = None;
+                true
+            }
+            _ => false,
+        }
+    };
+    if ours {
+        // Lock-free: enif_select(SEL_STOP) may run res_stop on this thread.
+        stop_and_close(env, obj, dev);
     }
 }
 
@@ -412,6 +459,7 @@ unsafe extern "C" fn nif_open(
             TunDev {
                 fd: AtomicI32::new(fd),
                 io_lock: Mutex::new(()),
+                monitor: Mutex::new(None),
             },
         );
         let term = enif_make_resource(env, obj as *const c_void);
@@ -509,11 +557,32 @@ unsafe extern "C" fn nif_arm(
         if enif_get_local_pid(env, *argv.add(1), &mut pid) == 0 {
             return enif_make_badarg(env);
         }
+        // A select keeps its resource alive until it is stopped, so a
+        // recipient that dies without calling stop/1 would pin the fd forever.
+        // Monitor it and let res_down tear the select down. The monitor lock is
+        // held across the arm so a down cannot close the fd between
+        // registering the monitor and selecting on it.
+        let dev = &*dev_ptr;
+        let mut mon_slot = dev.monitor.lock().unwrap();
+        if let Some(old) = mon_slot.take() {
+            enif_demonitor_process(env, dev_ptr as *const c_void, &old);
+        }
+        let mut mon: ErlNifMonitor = std::mem::zeroed();
+        let dead = enif_monitor_process(env, dev_ptr as *const c_void, &pid, &mut mon) > 0;
+        if !dead {
+            *mon_slot = Some(mon);
+        } else {
+            drop(mon_slot);
+            // Already gone: no down callback will come, so stop the select and
+            // report the device closed instead of leaking it.
+            stop_and_close(env, dev_ptr as *mut c_void, dev);
+            return make_error(env, make_atom(env, "eclosed"));
+        }
+
         // Same exclusion as read/write: the fd must still be ours when
         // enif_select registers it. Holding the lock across the call is safe
         // here — in READ mode enif_select never invokes this resource's stop
         // callback directly (that is SEL_STOP's path, which arm never passes).
-        let dev = &*dev_ptr;
         let _io = dev.io_lock.lock().unwrap();
         let Some(fd) = live_fd(dev) else {
             return make_error(env, make_atom(env, "eclosed"));
@@ -532,6 +601,8 @@ unsafe extern "C" fn nif_arm(
             &pid,
             msg,
         );
+        drop(_io);
+        drop(mon_slot);
         if rc == 0 {
             make_ok(env)
         } else if rc & (RET_INVALID_EVENT | RET_FAILED | RET_NOTSUP) != 0 {

@@ -99,7 +99,9 @@ smoke-test: lint
 # the aggregate.** Coverdata is per-`rebar3` process, so the eunit half and the CT
 # half have to be produced by one run of each in the same profile to merge.
 #
-# Run everything: lint, docs, all eunit, all PropEr, all CT, coverage.
+# Run everything: lint, docs, all eunit, all PropEr, all CT, coverage, and the
+# privileged TUN suite in its namespace (`tun-privileged`, which a plain CT run
+# skips for lack of CAP_NET_ADMIN).
 #
 # **CT coverage is taken per tier, not in one run.** A single `ct --cover` over
 # all 29 suites in one VM reproduced, on this tree and on its base, a run where
@@ -120,6 +122,7 @@ test: lint doc
     rebar3 ct --cover --sname i2per_ct --suite="$(bash scripts/ct-suites.sh slow)"
     mv _build/test/cover/ct.coverdata _build/test/cover/ct-slow.coverdata
     rebar3 cover --min_coverage 70
+    scripts/tun-privileged.sh
 
 # %%%%% The slow tier %%%%%
 #
@@ -151,6 +154,14 @@ eunit-module name:
 # Repeat one CT suite n times (flake hunting)
 repeat suite n:
     rebar3 ct --suite=apps/i2per/test/{{suite}} --repeat={{n}} --sname i2per_ct
+
+# Run the privileged TUN datapath suite in a throwaway user+net namespace.
+#
+# It opens a real /dev/net/tun, so a plain CT run skips it. The namespace gives
+# it CAP_NET_ADMIN without root or touching the host's interfaces. Part of
+# `test`, so the privileged path cannot rot back into a permanent skip.
+tun-privileged:
+    scripts/tun-privileged.sh
 
 # Run the external i2pd interoperability suite. This is an explicit opt-in and
 # is not part of the hermetic check gate.

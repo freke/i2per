@@ -43,9 +43,11 @@ Two tiers:
   mock SAM server. No privileges or real device required; session spawning,
   flow-key dedupe, monitor/teardown, `stats/0`, `sessions/0` and UDP RAW
   wiring are all covered here.
-- **Privileged (opt-in).** `i2per_tun_datapath_SUITE` opens a real
-  `/dev/net/tun`. Skipped unless `I2PER_TUN_PRIVILEGED=1` is set in the
-  environment, and it is outside the smoke tier. Run with
+- **Privileged.** `i2per_tun_datapath_SUITE` opens a real `/dev/net/tun`.
+  A plain CT run skips it unless `I2PER_TUN_PRIVILEGED=1` is set, because it
+  needs CAP_NET_ADMIN. `just tun-privileged` supplies that in a throwaway
+  user+net namespace (no root, no host interfaces touched), and `just test`
+  runs it, so the gate exercises it on every full run. By hand:
   `I2PER_TUN_PRIVILEGED=1 rebar3 ct --suite i2per_tun_datapath_SUITE`.
 
 ### Concurrency ceiling and listen host

@@ -82,6 +82,13 @@ CI refuses a tag that disagrees.
 
 ### Fixed
 
+- TUN device file descriptors leaked when the process that armed a select
+  exited: an armed `enif_select` keeps its resource alive until it is stopped,
+  so the destructor never ran and the interface stayed claimed (`ebusy`). The
+  NIF now monitors the arming process and tears the select down from the
+  `down` callback, and the privileged datapath suite runs in the gate through
+  a user+net namespace runner instead of skipping (#BHCCB51).
+
 - Tunnel builds on a firewalled router could never complete: the nearest hop
   (and the OBEP under the direct reply fallback) must hand the build reply to
   us directly, and with no session to us it drops the message, because our
